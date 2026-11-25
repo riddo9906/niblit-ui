@@ -14,6 +14,7 @@ import { useRuntimeStore } from '../state/runtimeStore';
 import { cn } from '../lib/utils';
 import { StatusDot, statusKind } from '../components/ui/StatusDot';
 import { type ChatAttachment, indexAttachment, documentContext } from '../services/attachmentsApi';
+import { approveAgentTool, fetchAgentToolCatalog, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
 
 interface ChatMessage {
   id: string;
@@ -22,9 +23,17 @@ interface ChatMessage {
   ts: string;
   streaming?: boolean;
   attachments?: ChatAttachment[];
+  toolTrace?: AgentToolTrace[];
 }
 
 type ChatMode = 'runtime' | 'inference';
+
+function safeToolArguments(value: unknown): string {
+  if (value === undefined) return '';
+  return JSON.stringify(value, (key, item) =>
+    /token|secret|password|credential|api[_-]?key/i.test(key) ? '[REDACTED]' : item, 2,
+  ) ?? String(value);
+}
 
 const examples = [
   'status',
@@ -64,6 +73,9 @@ export default function ChatPage() {
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [models, setModels] = useState<string[]>([]);
+  const [agentCatalog, setAgentCatalog] = useState<AgentToolCatalog | null>(null);
+  const [agentCatalogError, setAgentCatalogError] = useState('');
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState('niblit');
   const [executedModel, setExecutedModel] = useState<string | null>(null);
   const [executedMeta, setExecutedMeta] = useState<{
@@ -111,11 +123,27 @@ export default function ChatPage() {
       const ids = items.map((item) => item.id).filter(Boolean);
       setModels(ids);
       if (ids.length > 0) {
-        setSelectedModel(preferences.defaultModel === 'niblit' || ids.includes(preferences.defaultModel) ? preferences.defaultModel : 'niblit');
+        const localModels = ids.filter(id => !id.startsWith('openai/'));
+        const preferred = localModels.includes(preferences.defaultModel)
+          ? preferences.defaultModel
+          : localModels.find(id => /qwen2\.5-coder-3b/i.test(id)) || localModels[0] || ids[0];
+        setSelectedModel(preferred);
+        setChatMode(preferred === 'niblit' ? 'runtime' : 'inference');
       } else {
+        setSelectedModel('niblit');
         setChatMode('runtime');
       }
     });
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchAgentToolCatalog(controller.signal).then(setAgentCatalog).catch((cause: unknown) => {
+      if (!controller.signal.aborted) {
+        setAgentCatalogError(cause instanceof Error ? cause.message : 'Capability catalogue unavailable.');
+      }
+    });
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -132,6 +160,44 @@ export default function ChatPage() {
         message.id === assistantId ? { ...message, text, streaming } : message,
       ),
     );
+  }
+
+  async function approveToolCall(
+    messageId: string,
+    trace: AgentToolTrace,
+    decision: 'approve_once' | 'deny',
+  ) {
+    if (!trace.approval_id) return;
+    setError('');
+    setMessages(current => current.map(message => message.id !== messageId ? message : {
+      ...message,
+      toolTrace: message.toolTrace?.map(item => item.approval_id === trace.approval_id
+        ? { ...item, status: decision === 'approve_once' ? 'approving' : 'denying' }
+        : item),
+    }));
+    try {
+      const outcome = await approveAgentTool(trace.approval_id, decision);
+      const output = safeToolArguments(outcome.result ?? outcome);
+      const note = decision === 'deny'
+        ? '\\n\\n[Operator denied this tool call. Nothing was executed.]'
+        : '\\n\\n[Operator approved once; Core executed ' + trace.tool + '. Result follows.]\\n' + output;
+      setMessages(current => current.map(message => message.id !== messageId ? message : {
+        ...message,
+        text: message.text + note,
+        toolTrace: message.toolTrace?.map(item => item.approval_id === trace.approval_id
+          ? { ...item, status: outcome.status, error: outcome.error, result: outcome.result, approval_id: undefined }
+          : item),
+      }));
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : 'Tool approval failed';
+      setError(detail);
+      setMessages(current => current.map(message => message.id !== messageId ? message : {
+        ...message,
+        toolTrace: message.toolTrace?.map(item => item.approval_id === trace.approval_id
+          ? { ...item, status: 'error', error: detail, approval_id: undefined }
+          : item),
+      }));
+    }
   }
 
   async function runRuntimeChat(text: string, assistantId: string, signal: AbortSignal, documents: ChatAttachment[]) {
@@ -160,21 +226,50 @@ export default function ChatPage() {
     const attachmentContext = await documentContext(documents, text, signal);
     history.push({ role: 'user', content: attachmentContext + text });
 
-    let accumulated = '';
-    await streamInferenceChat(history, selectedModel, (token) => {
-      accumulated += token;
-      updateAssistantText(assistantId, accumulated, true);
-    }, signal, (meta) => {
-      setExecutedModel(meta.executed_model ?? null);
-      setExecutedMeta({
-        requested: meta.requested_model ?? null,
-        resolved: meta.resolved_model ?? null,
-        fallback: meta.fallback ?? null,
-        fallbackReason: meta.fallback_reason ?? null,
-        requestId: meta.request_id ?? null,
+    // Paid provider adapters remain conversation-only. Local GGUF models use
+    // Core's governed loop: schema validation, permission checks and dispatch
+    // all remain on the Core side of the inference boundary.
+    if (selectedModel.startsWith('openai/')) {
+      let accumulated = '';
+      await streamInferenceChat(history, selectedModel, (token) => {
+        accumulated += token;
+        updateAssistantText(assistantId, accumulated, true);
+      }, signal, (meta) => {
+        setExecutedModel(meta.executed_model ?? null);
+        setExecutedMeta({
+          requested: meta.requested_model ?? null,
+          resolved: meta.resolved_model ?? null,
+          fallback: meta.fallback ?? null,
+          fallbackReason: meta.fallback_reason ?? null,
+          requestId: meta.request_id ?? null,
+        });
       });
+      updateAssistantText(assistantId, accumulated || '[no response]', false);
+      return;
+    }
+
+    const requestId = crypto.randomUUID();
+    setActiveRequestId(requestId);
+    const result = await sendAgenticChat(history, selectedModel, signal, requestId);
+    void fetchAgentToolCatalog().then(setAgentCatalog).catch(() => undefined);
+    const model = result.niblit_model;
+    setExecutedModel(model?.executed_model ?? selectedModel);
+    setExecutedMeta({
+      requested: model?.requested_model ?? selectedModel,
+      resolved: model?.resolved_model ?? selectedModel,
+      fallback: model?.fallback ?? false,
+      fallbackReason: model?.fallback_reason ?? null,
+      requestId: result.request_id ?? null,
     });
-    updateAssistantText(assistantId, accumulated || '[no response]', false);
+    const citations = result.memory_retrieval?.citations?.length
+      ? '\n\nRetrieved sources:\n' + result.memory_retrieval.citations.map(item => '- ' + item).join('\n')
+      : '';
+    updateAssistantText(assistantId, (result.text || '[no response]') + citations, false);
+    setMessages(current => current.map(message =>
+      message.id === assistantId
+        ? { ...message, toolTrace: result.tool_trace, streaming: false }
+        : message,
+    ));
   }
 
   /** Abort an in-flight generation. Partial output is preserved and marked. */
@@ -271,6 +366,7 @@ export default function ChatPage() {
         );
       }
     } finally {
+      setActiveRequestId(null);
       if (!cancellingRef.current && abortRef.current === controller) {
         setBusy(false);
         if (abortRef.current === controller) abortRef.current = null;
@@ -304,6 +400,26 @@ export default function ChatPage() {
   }
 
   const activity = deriveActivity(busy, events[0]?.type);
+  const activeToolEvents = activeRequestId ? events.filter(event => {
+    if (!event.type.startsWith('agent.tool.')) return false;
+    const outer = event.payload as Record<string, unknown>;
+    const payload = outer.payload && typeof outer.payload === 'object'
+      ? outer.payload as Record<string, unknown>
+      : outer;
+    return payload.request_id === activeRequestId;
+  }).map(event => {
+    const outer = event.payload as Record<string, unknown>;
+    const payload = outer.payload && typeof outer.payload === 'object'
+      ? outer.payload as Record<string, unknown>
+      : outer;
+    return {
+      id: event.id,
+      type: event.type,
+      tool: String(payload.tool ?? 'unknown tool'),
+      status: String(payload.status ?? 'unknown'),
+      duration: typeof payload.duration_ms === 'number' ? payload.duration_ms : null,
+    };
+  }) : [];
   const coreKind = statusKind(layerStatus.cognitive);
 
   return (
@@ -328,14 +444,16 @@ export default function ChatPage() {
           <select className="chat-header__select" aria-label="Conversation mode" value={chatMode}
             disabled={busy} onChange={event => setChatMode(event.target.value as ChatMode)}>
             <option value="runtime">Niblit assistant</option>
-            <option value="inference" disabled={!models.length}>Model chat</option>
+            <option value="inference" disabled={!models.length}>Agentic GGUF chat</option>
           </select>
           {(models.length > 0 || chatMode === 'runtime') && (
             <select
               className="chat-header__select"
               value={selectedModel}
               onChange={(event) => {
-                setSelectedModel(event.target.value);
+                const nextModel = event.target.value;
+                setSelectedModel(nextModel);
+                setChatMode(nextModel === 'niblit' ? 'runtime' : 'inference');
               }}
               aria-label="Inference model"
             >
@@ -354,9 +472,80 @@ export default function ChatPage() {
 
       <div className="runtime-strip" aria-live="polite">
         <span className={cn('runtime-dot', activity.key === 'idle' && 'runtime-dot--idle')} />
-        <span>{busy && selectedModel === 'niblit' ? 'Waiting for governed inference or generating…' : activity.label}</span>
+        <span>{busy && chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'Agent running · Core-governed tools…' : busy && selectedModel === 'niblit' ? 'Waiting for governed inference or generating…' : activity.label}</span>
         {activity.key !== 'idle' && <span className="runtime-strip__pulse" aria-hidden="true" />}
       </div>
+
+      <details className="chat-tool-trace chat-agent-catalog">
+        <summary>
+          Agent capabilities · {agentCatalog ? agentCatalog.registry_ready ? `${agentCatalog.tool_count} tools` : 'registry initializes on first agent request' : agentCatalogError ? 'unavailable' : 'loading'}
+          {agentCatalog ? ` · ${agentCatalog.skills.count} skills` : ''}
+        </summary>
+        {agentCatalogError && <p className="chat-tool-trace__error">{agentCatalogError}</p>}
+        {agentCatalog && !agentCatalog.registry_ready && (
+          <p>The capability list becomes available after Core initializes the governed agent registry. A catalogue read does not start or modify Core.</p>
+        )}
+        {agentCatalog && agentCatalog.registry_ready && (
+          <div className="chat-tool-trace__items">
+            <section className="chat-tool-trace__item">
+              <strong>MCP providers</strong>
+              {Object.entries(agentCatalog.mcp.servers).map(([name, status]) => (
+                <div key={name} className="chat-tool-trace__heading">
+                  <code>{name}</code>
+                  <span className={'chat-tool-trace__status chat-tool-trace__status--' + (status.available ? 'success' : 'error')}>
+                    {status.available ? 'connected' : 'unavailable'}
+                  </span>
+                </div>
+              ))}
+            </section>
+            <section className="chat-tool-trace__item">
+              <strong>Instruction packs · {agentCatalog.skills.count}</strong>
+              {agentCatalog.skills.skills.map(skill => (
+                <div key={skill.name} className="chat-tool-trace__heading">
+                  <code>{skill.name}</code>
+                  <span className="chat-tool-trace__duration">{skill.source}</span>
+                  <span>{skill.description}</span>
+                </div>
+              ))}
+            </section>
+            <section className="chat-tool-trace__item">
+              <strong>Registered tools · {agentCatalog.tool_count}</strong>
+              {agentCatalog.tools.map(tool => (
+                <div key={tool.name} className="chat-tool-trace__item">
+                  <div className="chat-tool-trace__heading">
+                    <code>{tool.name}</code>
+                    <span className={'chat-tool-trace__status chat-tool-trace__status--' + (tool.available ? 'success' : 'error')}>
+                      {tool.available ? 'available' : 'unavailable'}
+                    </span>
+                    {tool.requires_authorization && <span className="chat-tool-trace__status chat-tool-trace__status--authorization_required">approval required</span>}
+                  </div>
+                  <span>{tool.category} · {tool.risk_class} risk · {tool.side_effect_level}</span>
+                  <p>{tool.description}</p>
+                </div>
+              ))}
+            </section>
+          </div>
+        )}
+      </details>
+
+      {activeToolEvents.length > 0 && (
+        <details className="chat-tool-trace" open>
+          <summary>Live tool execution · {activeToolEvents.length} events</summary>
+          <div className="chat-tool-trace__items">
+            {activeToolEvents.map(event => (
+              <section className="chat-tool-trace__item" key={event.id}>
+                <div className="chat-tool-trace__heading">
+                  <code>{event.tool}</code>
+                  <span className={'chat-tool-trace__status chat-tool-trace__status--' + event.status}>
+                    {event.type.replace('agent.tool.', '')} · {event.status.replace(/_/g, ' ')}
+                  </span>
+                  {event.duration != null && <span className="chat-tool-trace__duration">{event.duration.toFixed(1)} ms</span>}
+                </div>
+              </section>
+            ))}
+          </div>
+        </details>
+      )}
 
       <div className="chat-log" ref={logRef} aria-live="polite">
         {messages.length === 0 ? (
@@ -394,7 +583,7 @@ export default function ChatPage() {
                 {message.role === 'assistant' && message.streaming && (
                   <span className="chat-streaming">
                     <span className="chat-streaming-dot" />
-                    streaming…
+                    {chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'agent running…' : 'streaming…'}
                   </span>
                 )}
               </header>
@@ -408,6 +597,39 @@ export default function ChatPage() {
                 )}
                 {message.streaming ? <span className="chat-cursor">▍</span> : null}
               </div>
+              {message.toolTrace && message.toolTrace.length > 0 && (
+                <details className="chat-tool-trace">
+                  <summary>Tool activity · {message.toolTrace.length} call{message.toolTrace.length === 1 ? '' : 's'}</summary>
+                  <div className="chat-tool-trace__items">
+                    {message.toolTrace.map((trace, index) => (
+                      <section className="chat-tool-trace__item" key={trace.tool_call_id || trace.tool + '-' + index}>
+                        <div className="chat-tool-trace__heading">
+                          <code>{trace.tool}</code>
+                          <span className={'chat-tool-trace__status chat-tool-trace__status--' + trace.status}>
+                            {trace.status.replace(/_/g, ' ')}
+                          </span>
+                          {trace.duration_ms != null && <span className="chat-tool-trace__duration">{trace.duration_ms.toFixed(1)} ms</span>}
+                        </div>
+                        {trace.arguments && Object.keys(trace.arguments).length > 0 && (
+                          <pre>{safeToolArguments(trace.arguments)}</pre>
+                        )}
+                        {trace.error && <p className="chat-tool-trace__error">{trace.error}</p>}
+                        {trace.note && <p>{trace.note}</p>}
+                        {trace.status === 'authorization_required' && trace.approval_id && (
+                          <div className="chat-tool-trace__approval">
+                            <span>Core requires your approval before this action can run.</span>
+                            <button type="button" onClick={() => void approveToolCall(message.id, trace, 'approve_once')}>Approve once</button>
+                            <button type="button" className="chat-tool-trace__deny" onClick={() => void approveToolCall(message.id, trace, 'deny')}>Deny</button>
+                          </div>
+                        )}
+                        {trace.result !== undefined && (
+                          <pre>{safeToolArguments(trace.result)}</pre>
+                        )}
+                      </section>
+                    ))}
+                  </div>
+                </details>
+              )}
             </article>
           ))
         )}
