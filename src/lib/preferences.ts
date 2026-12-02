@@ -4,12 +4,16 @@ import { useEffect, useState } from 'react';
 export interface Preferences {
   coreUrl: string; theme: 'dark' | 'light'; density: 'comfortable' | 'compact';
   textScale: number; reduceMotion: boolean; liveUpdates: boolean; refreshSeconds: number;
+  /** 0 = solid interface, 90 = almost fully see-through over the ambient artwork. */
+  uiTransparency: number; /** Show the live pulsing Niblit mark behind the interface. */
+  ambientBackground: boolean;
   eventLimit: number; showRaw: boolean; confirmActions: boolean; sendOnEnter: boolean;
   defaultModel: string; temperature: number; maxTokens: number;
 }
 export const defaultPreferences: Preferences = {
   coreUrl: import.meta.env.VITE_NIBLIT_API_URL || 'http://127.0.0.1:5000',
   theme: 'dark', density: 'comfortable', textScale: 100, reduceMotion: false,
+  uiTransparency: 30, ambientBackground: true,
   liveUpdates: true, refreshSeconds: 10, eventLimit: 200, showRaw: false,
   confirmActions: true, sendOnEnter: true, defaultModel: '', temperature: 0.2, maxTokens: 512,
 };
@@ -32,11 +36,13 @@ export function normalizePreferences(value: Partial<Preferences>): Preferences {
   p.theme = value.theme === 'light' ? 'light' : 'dark';
   p.density = value.density === 'compact' ? 'compact' : 'comfortable';
   p.textScale = clamp(value.textScale, 100, 85, 125);
+  // Cap below 100% so interface text always keeps a readable backing surface.
+  p.uiTransparency = Math.round(clamp(value.uiTransparency, 30, 0, 90));
   p.refreshSeconds = Math.round(clamp(value.refreshSeconds, 10, 5, 120));
   p.eventLimit = Math.round(clamp(value.eventLimit, 200, 20, 1000));
   p.temperature = clamp(value.temperature, 0.2, 0, 2);
   p.maxTokens = Math.round(clamp(value.maxTokens, 512, 32, 4096));
-  for (const key of ['reduceMotion', 'liveUpdates', 'showRaw', 'confirmActions', 'sendOnEnter'] as const) {
+  for (const key of ['reduceMotion', 'liveUpdates', 'showRaw', 'confirmActions', 'sendOnEnter', 'ambientBackground'] as const) {
     p[key] = typeof value[key] === 'boolean' ? value[key] : defaultPreferences[key];
   }
   p.defaultModel = typeof value.defaultModel === 'string' ? value.defaultModel.slice(0, 200) : '';

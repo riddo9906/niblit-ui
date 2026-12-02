@@ -4,16 +4,19 @@ import { cn } from '../lib/utils';
 import { useRuntimeStore } from '../state/runtimeStore';
 import type { LayerName } from '../types/runtime';
 import { StatusDot, statusKind } from './ui/StatusDot';
-import { EmptyState } from './ui/States';
 import CommandPalette from './commands/CommandPalette';
-import SubsystemPanel from './SubsystemPanel';
+import BootScreen, { useBootGate } from './BootScreen';
+import SystemInspector from './SystemInspector';
 import { usePreferences } from '../lib/preferences';
+import AmbientBackdrop from './AmbientBackdrop';
 
 /** Small inline monochrome markers (currentColor tinted). No external icon dep. */
 function NavIcon({ icon }: { icon: string }) {
   const paths: Record<string, string> = {
+    desktop: 'M2 3h12v7H2zM6 12.5h4',
     overview: 'M3 3h4v4H3zM10 3h3v3h-3zM3 10h4v4H3zM10 10h5v4h-5z',
     chat: 'M3 2h10v9H5l-2 2V2z',
+    search: 'M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM10 10l3.5 3.5',
     brain: 'M8 2a3 3 0 0 1 3 3v3a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z',
     wave: 'M2 11l2-2 2 2 3-3 3 3v3H2z',
     memory: 'M3 4h10v2H3zM5 7h8v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7z',
@@ -21,6 +24,8 @@ function NavIcon({ icon }: { icon: string }) {
     exec: 'M5 3l6 5-6 5z',
     trade: 'M3 9l3-3 2 2 3-3 3 3h2v3H3z',
     cmd: 'M5 5l6 6M11 5l-6 6',
+    activity: 'M2 8h2l1.5-4 2.5 8 1.5-4h3',
+    capabilities: 'M2 3h5v5H2zM9 3h5v5H9zM2 10h5v3H2zM9 10h5v3H9z',
   };
   return (
     <svg viewBox="0 0 16 16" className="navicon" aria-hidden="true">
@@ -36,29 +41,33 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
     id: 'intelligence',
     label: 'Intelligence',
     items: [
-      { to: '/chat', label: 'Chat', sub: 'Cognitive workspace', icon: 'chat' },
-      { to: '/cognitive', label: 'Cognitive', sub: 'Core & governance', icon: 'brain' },
-      { to: '/inference', label: 'Inference', sub: 'Model bridge', icon: 'wave' },
+      { to: '/chat', label: 'Chat', sub: 'Ask and act', icon: 'chat' },
+      { to: '/search', label: 'Search', sub: 'Discover sources', icon: 'search' },
+      { to: '/browser', label: 'Browser', sub: 'Rendered web', icon: 'folder' },
+      { to: '/intel', label: 'Research', sub: 'Evidence & memory', icon: 'brain' },
+    ],
+  },
+  {
+    id: 'operations',
+    label: 'Operations',
+    items: [
+      { to: '/market', label: 'Market desk', sub: 'Research & execution', icon: 'trade' },
+      { to: '/commands', label: 'Command', sub: 'All capabilities', icon: 'cmd' },
+      { to: '/desktop', label: 'Desktop Commander', sub: 'Governed desktop', icon: 'desktop' },
+      { to: '/consoles', label: 'Standalone consoles', sub: 'Four operator windows', icon: 'capabilities' },
+      { to: '/files', label: 'Files', sub: 'Niblit workspace', icon: 'folder' },
     ],
   },
   {
     id: 'system',
     label: 'System',
     items: [
-      { to: '/', label: 'Overview', sub: 'Runtime home', icon: 'overview', end: true },
-      { to: '/memory', label: 'Memory', sub: 'Vector store', icon: 'memory' },
-      { to: '/files', label: 'Files', sub: 'Niblit workspace', icon: 'folder' },
+      { to: '/overview', label: 'System overview', sub: 'Runtime home', icon: 'overview' },
+      { to: '/models', label: 'Models', sub: 'Inventory & roles', icon: 'wave' },
+      { to: '/capabilities', label: 'Capabilities', sub: 'MCP, tools & skills', icon: 'capabilities' },
+      { to: '/activity', label: 'Activity', sub: 'Traces & spans', icon: 'activity' },
       { to: '/architecture', label: 'Architecture', sub: 'Repositories & layers', icon: 'brain' },
       { to: '/settings', label: 'Settings', sub: 'Connection & preferences', icon: 'cmd' },
-    ],
-  },
-  {
-    id: 'autonomy',
-    label: 'Autonomy',
-    items: [
-      { to: '/execution', label: 'Execution', sub: 'Guarded actions', icon: 'exec' },
-      { to: '/trading', label: 'Trading', sub: 'Governed runtime', icon: 'trade' },
-      { to: '/commands', label: 'Commands', sub: 'Core control surface', icon: 'cmd' },
     ],
   },
 ];
@@ -71,20 +80,24 @@ const layers: Array<{ key: LayerName; label: string }> = [
 
 type SimpleEvent = { id: string; type: string; timestamp: number };
 
-function HeaderBar({ layerStatus }: { layerStatus: Record<LayerName, string> }) {
+function HeaderBar({ layerStatus, onOpenBoot }: { layerStatus: Record<LayerName, string>; onOpenBoot: () => void }) {
   const ok = statusKind(layerStatus.cognitive) === 'ok';
   return (
     <header className="header-bar">
       <div className="header-bar__left">
-        <div className="niblit-logo">
+        <NavLink to="/" className="niblit-logo" title="Niblit desktop launcher">
           <span className="niblit-logo__dot" />
           <span className="niblit-logo__text">NIBLIT</span>
-        </div>
-        <span className="niblit-tagline">Local Autonomous Intelligence Runtime</span>
+        </NavLink>
+        <span className="niblit-tagline">Unified Intelligence Operating Environment</span>
       </div>
       <div className="header-bar__right">
+        <button type="button" className="header-pill" onClick={onOpenBoot} title="Open the boot log">
+          Boot log
+        </button>
+        <NavLink to="/" className="header-pill">Workspaces</NavLink>
         <StatusDot status={layerStatus.cognitive} label={ok ? 'CORE CONNECTED' : undefined} pulse={ok} />
-        <span className="header-meta">v0.1.0</span>
+        <span className="header-meta">v0.1.0 · R27</span>
       </div>
     </header>
   );
@@ -116,6 +129,13 @@ function NavSection({ group }: { group: { id: string; label: string; items: NavI
 function LeftSidebar() {
   return (
     <aside className="side-nav">
+      <NavLink to="/" end className={({ isActive }) => cn('launcher-link', isActive && 'launcher-link--active')}>
+        <span className="launcher-link__glyph" aria-hidden="true">▦</span>
+        <span>
+          <strong>NIBLIT DESKTOP</strong>
+          <small>All workspaces</small>
+        </span>
+      </NavLink>
       <nav className="nav">
         {navGroups.map((group) => (
           <NavSection key={group.id} group={group} />
@@ -123,67 +143,6 @@ function LeftSidebar() {
       </nav>
       <div className="nav__footer">
         <span className="nav-footprint">Local runtime · Offline-first</span>
-      </div>
-    </aside>
-  );
-}
-
-const contextTabs: Array<{ id: string; label: string }> = [
-  { id: 'runtime', label: 'System' },
-  { id: 'activity', label: 'Activity' },
-  { id: 'memory', label: 'Memory' },
-  { id: 'tasks', label: 'Tasks' },
-  { id: 'models', label: 'Models' },
-];
-
-function RightPanel({ layerStatus, events }: { layerStatus: Record<LayerName, string>; events: SimpleEvent[] }) {
-  const [tab, setTab] = useState('runtime');
-  return (
-    <aside className="context-panel">
-      <div className="context-panel__tabs">
-        {contextTabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={cn('context-tab', tab === t.id && 'context-tab--active')}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-      <div className="context-panel__body">
-        {tab === 'runtime' && (
-          <div className="service-grid">
-            {layers.map((layer) => (
-              <div key={layer.key} className="service-row">
-                <StatusDot status={layerStatus[layer.key]} />
-                <span className="service-row__name">{layer.label}</span>
-                <span className="service-row__value">{layerStatus[layer.key]}</span>
-              </div>
-            ))}
-          </div>
-        )}
-        {tab === 'activity' && (
-          <ul className="activity-list">
-            {events.length === 0 ? (
-              <EmptyState title="No recent activity" kind="idle" />
-            ) : (
-              events
-                .slice(-12)
-                .reverse()
-                .map((ev) => (
-                  <li key={ev.id} className="activity-item">
-                    <span className="activity-item__type">{ev.type}</span>
-                    <span className="activity-item__time">{new Date(ev.timestamp).toLocaleTimeString()}</span>
-                  </li>
-                ))
-            )}
-          </ul>
-        )}
-        {tab === 'memory' && <SubsystemPanel section="memory" title="Memory" compact />}
-        {tab === 'tasks' && <SubsystemPanel section="execution" title="Tasks and services" compact />}
-        {tab === 'models' && <SubsystemPanel section="inference" title="Model inventory" compact />}
       </div>
     </aside>
   );
@@ -214,14 +173,16 @@ function StatusBar({
         ))}
       </div>
       <div className="status-bar__right">
-        <NavLink to="/trading" className="observe-badge">TRADING STATUS</NavLink>
+        <NavLink to="/" className="observe-badge">LAUNCHER</NavLink>
+        <NavLink to="/search" className="observe-badge">SEARCH</NavLink>
+        <NavLink to="/browser" className="observe-badge">BROWSER WORKSPACE</NavLink>
         <button
           type="button"
           className="context-toggle"
           onClick={onToggleContext}
-          aria-label={contextOpen ? 'Hide system context' : 'Show system context'}
+          aria-label={contextOpen ? 'Hide system inspector' : 'Show system inspector'}
         >
-          {contextOpen ? '✕ Panel' : 'Panel'}
+          {contextOpen ? '✕ Inspector' : 'Inspector'}
         </button>
         <span className="status-bar__version">Niblit v0.1.0</span>
       </div>
@@ -237,9 +198,18 @@ export default function AppShell({ children }: { children: ReactNode }) {
     root.dataset.density = preferences.density;
     root.dataset.reducedMotion = String(preferences.reduceMotion);
     root.style.zoom = String(preferences.textScale / 100);
-  }, [preferences.theme, preferences.density, preferences.reduceMotion, preferences.textScale]);
+    // Interface transparency over the live ambient mark. 0 = solid panels,
+    // 90 = mostly see-through. The mark gets stronger as the interface clears.
+    const transparency = Math.max(0, Math.min(90, preferences.uiTransparency)) / 100;
+    root.style.setProperty('--ui-transparency', String(transparency));
+    root.style.setProperty('--ui-opacity', String(1 - transparency));
+    root.style.setProperty('--ambient-strength', String(0.25 + transparency * 0.55));
+    root.dataset.ambient = preferences.ambientBackground ? 'on' : 'off';
+  }, [preferences.theme, preferences.density, preferences.reduceMotion,
+      preferences.textScale, preferences.uiTransparency, preferences.ambientBackground]);
   const [contextOpen, setContextOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const boot = useBootGate();
   const { layerStatus, activeLayer, events } = useRuntimeStore();
   const systemOk = statusKind(layerStatus.cognitive) === 'ok';
 
@@ -249,6 +219,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
         event.preventDefault();
         setPaletteOpen((open) => !open);
       }
+      if (event.key === 'Escape') setPaletteOpen(false);
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -256,7 +227,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="app-shell">
-      <HeaderBar layerStatus={layerStatus} />
+      <AmbientBackdrop />
+      <HeaderBar layerStatus={layerStatus} onOpenBoot={boot.open} />
       <div className="shell-body">
         <LeftSidebar />
         <main className="workspace">
@@ -270,7 +242,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
             {children}
           </div>
         </main>
-        {contextOpen && <RightPanel layerStatus={layerStatus} events={events as SimpleEvent[]} />}
+        {contextOpen && (
+          <aside className="context-panel context-panel--inspector" aria-label="Niblit System Inspector">
+            <div className="context-panel__head">
+              <h2>System Inspector</h2>
+              <span>{events.length} runtime events</span>
+            </div>
+            <SystemInspector />
+          </aside>
+        )}
       </div>
       <StatusBar
         layerStatus={layerStatus}
@@ -279,7 +259,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
         contextOpen={contextOpen}
       />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      {boot.visible && <BootScreen onDone={boot.close} />}
     </div>
   );
 }
 
+export type { SimpleEvent };

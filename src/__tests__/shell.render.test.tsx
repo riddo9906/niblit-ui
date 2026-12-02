@@ -24,16 +24,16 @@ describe('AppShell render (AIOS frame)', () => {
 
     // Header + brand
     expect(html).toContain('NIBLIT');
-    expect(html).toContain('Local Autonomous Intelligence Runtime');
+    expect(html).toContain('Unified Intelligence Operating Environment');
 
     // Grouped navigation
     expect(html).toContain('Intelligence');
     expect(html).toContain('System');
-    expect(html).toContain('Autonomy');
-    expect(html).toContain('Overview');
+    expect(html).toContain('Operations');
+    expect(html).toContain('System overview');
     expect(html).toContain('Chat');
     expect(html).toContain('Memory');
-    expect(html).toContain('Trading');
+    expect(html).toContain('Market desk');
 
     // Workspace surfaces the child content
     expect(html).toContain('workspace content');
@@ -42,7 +42,7 @@ describe('AppShell render (AIOS frame)', () => {
     expect(html).toContain('Core');
     expect(html).toContain('Cloud');
     expect(html).toContain('Execution');
-    expect(html).toContain('TRADING STATUS');
+    expect(html).toContain('LAUNCHER');
 
     // Default seed state is 'Connecting…' → read-only banner is shown
     expect(html).toContain('read-only');

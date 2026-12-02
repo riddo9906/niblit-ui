@@ -6,7 +6,17 @@ export interface ChatResponse {
   reply: string;
   model?: string;
   assistant?: string;
-  niblit_model?: { generation_performed?: boolean; executed_model?: string | null; fallback?: boolean };
+  niblit_model?: {
+    profile_id?: string;
+    profile_schema?: string;
+    base_model_id?: string;
+    weights_owner?: string;
+    niblit_specific_checkpoint?: boolean;
+    generation_performed?: boolean;
+    executed_model?: string | null;
+    fallback?: boolean;
+    generation_receipt?: Record<string, unknown> | null;
+  };
   memory_retrieval?: { enabled?: boolean; issues?: string[]; citations?: string[]; reason?: string };
   error?: string;
   document_sources?: Array<{ name: string; pages_selected: number[] }>;
@@ -43,6 +53,67 @@ export interface RuntimeStatus {
 export interface ModelInfo {
   id: string;
   object?: string;
+}
+
+export interface NativeModelProfile {
+  id: 'niblit';
+  display_name: string;
+  kind: 'composite_cognitive_runtime';
+  base_model?: {
+    id?: string;
+    default_id?: string;
+    available_ids?: string[];
+    context_limit_tokens?: number | null;
+    artifact?: { file_name?: string | null; file_size_bytes?: number | null; sha256?: string | null; digest_status?: string };
+    runtime_options?: Record<string, unknown> | null;
+    gguf_metadata_status?: 'observed' | 'unavailable' | null;
+    gguf_metadata?: {
+      schema?: string;
+      format?: { version?: number; file_type?: string | null; quantization_version?: number | null };
+      model?: {
+        architecture?: string;
+        name?: string | null;
+        context_length?: number | null;
+        embedding_length?: number | null;
+        block_count?: number | null;
+        feed_forward_length?: number | null;
+      };
+      tokenizer?: {
+        model?: string | null;
+        vocabulary_entries?: number | null;
+        bos_token_id?: number | null;
+        eos_token_id?: number | null;
+        chat_template_sha256?: string | null;
+      };
+      tensors?: { count?: number; stored_element_count?: number };
+    } | null;
+  };
+  runtime_descriptor?: {
+    registered?: boolean;
+    loaded?: boolean;
+    context_limit?: number;
+    engine?: {
+      backend?: string;
+      runtime_version?: string;
+      running?: boolean;
+      context_size?: number;
+      threads?: number;
+      requested_gpu_layers?: number;
+    } | null;
+  } | null;
+  artifact_identity_status?: 'observed' | 'unavailable' | 'not_requested' | 'base_model_not_registered';
+  status?: { registry_status?: string; base_model_registered?: boolean; generative_ready?: boolean; reason?: string | null };
+}
+
+export async function fetchNativeModelProfile(): Promise<NativeModelProfile | null> {
+  try {
+    const response = await fetch(apiUrl('/api/models/native'));
+    if (!response.ok) return null;
+    const profile = await response.json() as NativeModelProfile;
+    return profile?.id === 'niblit' ? profile : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchHealth(): Promise<boolean> {

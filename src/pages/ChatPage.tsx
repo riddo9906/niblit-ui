@@ -5,6 +5,8 @@ import { usePreferences } from '../lib/preferences';
 import {
   CloudChatMessage,
   fetchInferenceModels,
+  fetchNativeModelProfile,
+  type NativeModelProfile,
   sendChat,
   researchReceipt,
   responseText,
@@ -15,6 +17,8 @@ import { cn } from '../lib/utils';
 import { StatusDot, statusKind } from '../components/ui/StatusDot';
 import { type ChatAttachment, indexAttachment, documentContext } from '../services/attachmentsApi';
 import { approveAgentTool, fetchAgentToolCatalog, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
+import DeskPetAvatar from '../components/DeskPetAvatar';
+import OllamaAgenticWorkspace from '../components/OllamaAgenticWorkspace';
 
 interface ChatMessage {
   id: string;
@@ -27,6 +31,15 @@ interface ChatMessage {
 }
 
 type ChatMode = 'runtime' | 'inference';
+
+/**
+ * Core's own /chat route answers two identities: the composite cognitive
+ * runtime (`niblit`) and the first-party decoder (`niblit-native[:checkpoint]`).
+ * Everything else is an external GGUF/OpenAI id served by /v1/inference/chat.
+ */
+function isCoreRoutedModel(model: string): boolean {
+  return model === 'niblit' || model.startsWith('niblit-native');
+}
 
 function safeToolArguments(value: unknown): string {
   if (value === undefined) return '';
@@ -73,6 +86,7 @@ export default function ChatPage() {
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [models, setModels] = useState<string[]>([]);
+  const [nativeModelProfile, setNativeModelProfile] = useState<NativeModelProfile | null>(null);
   const [agentCatalog, setAgentCatalog] = useState<AgentToolCatalog | null>(null);
   const [agentCatalogError, setAgentCatalogError] = useState('');
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
@@ -119,16 +133,19 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
+    void fetchNativeModelProfile().then(setNativeModelProfile);
     void fetchInferenceModels().then((items) => {
       const ids = items.map((item) => item.id).filter(Boolean);
       setModels(ids);
       if (ids.length > 0) {
         const localModels = ids.filter(id => !id.startsWith('openai/'));
-        const preferred = localModels.includes(preferences.defaultModel)
-          ? preferences.defaultModel
-          : localModels.find(id => /qwen2\.5-coder-3b/i.test(id)) || localModels[0] || ids[0];
+        const preferred = !preferences.defaultModel || preferences.defaultModel === 'niblit'
+          ? 'niblit'
+          : localModels.includes(preferences.defaultModel)
+            ? preferences.defaultModel
+            : localModels.find(id => /qwen2\.5-coder-3b/i.test(id)) || localModels[0] || ids[0];
         setSelectedModel(preferred);
-        setChatMode(preferred === 'niblit' ? 'runtime' : 'inference');
+        setChatMode(isCoreRoutedModel(preferred) ? 'runtime' : 'inference');
       } else {
         setSelectedModel('niblit');
         setChatMode('runtime');
@@ -346,7 +363,7 @@ export default function ChatPage() {
     setAttachments([]);
 
     try {
-      if (selectedModel !== 'niblit' && chatMode === 'inference' && models.length > 0) {
+      if (!isCoreRoutedModel(selectedModel) && chatMode === 'inference' && models.length > 0) {
         await runInferenceChat(text, assistantId, controller.signal, documents);
       } else {
         await runRuntimeChat(text, assistantId, controller.signal, documents);
@@ -421,6 +438,12 @@ export default function ChatPage() {
     };
   }) : [];
   const coreKind = statusKind(layerStatus.cognitive);
+  const pendingApprovals = messages.reduce(
+    (count, message) => count + (message.toolTrace?.filter(
+      trace => trace.status === 'authorization_required' && Boolean(trace.approval_id),
+    ).length ?? 0),
+    0,
+  );
 
   return (
     <div className="chat-page">
@@ -428,7 +451,11 @@ export default function ChatPage() {
         <div className="chat-header__identity">
           <span className="chat-header__title">Niblit</span>
           <span className="chat-header__mode">
-            {selectedModel === 'niblit' ? 'Niblit — Unified Cognitive Assistant · governed Core routing' : chatMode === 'inference'
+            {selectedModel === 'niblit'
+              ? 'Niblit — Unified Cognitive Assistant · governed Core routing'
+              : selectedModel.startsWith('niblit-native')
+                ? `Niblit native decoder · ${selectedModel.replace('niblit-native:', '') || 'best measured checkpoint'}`
+                : chatMode === 'inference'
               ? `Inference · Selected ${selectedModel || 'no model'}`
               : `Core commands + conversation${selectedModel ? ` · ${selectedModel}` : ' · model unavailable'}`}
           </span>
@@ -453,11 +480,14 @@ export default function ChatPage() {
               onChange={(event) => {
                 const nextModel = event.target.value;
                 setSelectedModel(nextModel);
-                setChatMode(nextModel === 'niblit' ? 'runtime' : 'inference');
+                // `niblit` (composite runtime) and `niblit-native*` (the
+                // first-party decoder) are served by Core's /chat; only
+                // GGUF/OpenAI ids go through the streaming inference endpoint.
+                setChatMode(isCoreRoutedModel(nextModel) ? 'runtime' : 'inference');
               }}
               aria-label="Inference model"
             >
-              <option value="niblit">Niblit — Unified Cognitive Assistant</option>
+              <option value="niblit">{nativeModelProfile?.display_name || 'Niblit — Unified Cognitive Assistant'}{nativeModelProfile?.base_model?.id && nativeModelProfile.base_model.id !== 'UNKNOWN' ? ` · ${nativeModelProfile.base_model.id}` : ''}{nativeModelProfile?.base_model?.gguf_metadata?.model?.architecture ? ` · ${nativeModelProfile.base_model.gguf_metadata.model.architecture}` : ''}{nativeModelProfile?.base_model?.context_limit_tokens ? ` · ${nativeModelProfile.base_model.context_limit_tokens.toLocaleString()} runtime ctx` : ''}{nativeModelProfile?.base_model?.gguf_metadata?.model?.context_length ? ` / ${nativeModelProfile.base_model.gguf_metadata.model.context_length.toLocaleString()} model ctx` : ''}{nativeModelProfile?.artifact_identity_status === 'observed' ? ` · ${nativeModelProfile.runtime_descriptor?.loaded ? 'loaded' : 'registered'}` : ''}</option>
               {models.map((model) => (
                 <option key={model} value={model}>{model}</option>
               ))}
@@ -475,6 +505,14 @@ export default function ChatPage() {
         <span>{busy && chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'Agent running · Core-governed tools…' : busy && selectedModel === 'niblit' ? 'Waiting for governed inference or generating…' : activity.label}</span>
         {activity.key !== 'idle' && <span className="runtime-strip__pulse" aria-hidden="true" />}
       </div>
+      <DeskPetAvatar
+        busy={busy}
+        pendingApprovals={pendingApprovals}
+        activeToolName={activeToolEvents[0]?.tool}
+        modelName={selectedModel}
+      />
+
+      <OllamaAgenticWorkspace />
 
       <details className="chat-tool-trace chat-agent-catalog">
         <summary>

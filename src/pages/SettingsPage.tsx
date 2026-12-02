@@ -7,14 +7,27 @@ export default function SettingsPage() {
   const [draft, setDraft] = useState(readPreferences);
   const [message, setMessage] = useState('');
   const set = <K extends keyof Preferences>(key: K, value: Preferences[K]) => setDraft(p => ({ ...p, [key]: value }));
-  const toggle = (key: 'liveUpdates' | 'reduceMotion' | 'showRaw' | 'confirmActions' | 'sendOnEnter', label: string) =>
-    <label className="setting-toggle"><input type="checkbox" checked={draft[key]} onChange={e => set(key, e.target.checked)} />{label}</label>;
+  // Apply appearance changes immediately so the transparency bar is a live
+  // preview; persistence still happens only on Save.
+  const applyAppearance = (next: Preferences) => {
+    const transparency = Math.max(0, Math.min(90, next.uiTransparency)) / 100;
+    const root = document.documentElement;
+    root.style.setProperty('--ui-transparency', String(transparency));
+    root.style.setProperty('--ui-opacity', String(1 - transparency));
+    root.style.setProperty('--ambient-strength', String(0.25 + transparency * 0.55));
+    root.dataset.ambient = next.ambientBackground ? 'on' : 'off';
+  };
+  const toggle = (key: 'liveUpdates' | 'reduceMotion' | 'showRaw' | 'confirmActions' | 'sendOnEnter' | 'ambientBackground', label: string) =>
+    <label className="setting-toggle"><input type="checkbox" checked={draft[key]} onChange={e => { const next = { ...draft, [key]: e.target.checked } as Preferences; setDraft(next); applyAppearance(next); }} />{label}</label>;
   return <div className="settings-page"><h1>Settings</h1><p>Preferences stay on this device. Backend readiness and permissions still come from Core.</p>
     <form onSubmit={e => { e.preventDefault(); try { const next = savePreferences(draft); setDraft(next); setMessage('Settings saved'); if (next.coreUrl !== API_BASE_URL) window.location.reload(); } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not save preferences'); } }}>
       <div className="settings-grid"><fieldset><legend>Appearance</legend>
         <label>Theme<select value={draft.theme} onChange={e => set('theme', e.target.value as Preferences['theme'])}><option value="dark">Dark</option><option value="light">Light</option></select></label>
         <label>Density<select value={draft.density} onChange={e => set('density', e.target.value as Preferences['density'])}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
         <label>Interface scale: {draft.textScale}%<input type="range" min="85" max="125" step="5" value={draft.textScale} onChange={e => set('textScale', Number(e.target.value))} /></label>
+        <label>Interface transparency: {draft.uiTransparency}%<input type="range" min="0" max="90" step="5" value={draft.uiTransparency} aria-describedby="ui-transparency-help" onChange={e => { const next = { ...draft, uiTransparency: Number(e.target.value) }; set('uiTransparency', next.uiTransparency); applyAppearance(next); }} /></label>
+        <small id="ui-transparency-help">0% keeps solid panels; higher values let the live ambient Niblit mark show through. Panels keep a readable backing surface.</small>
+        {toggle('ambientBackground', 'Live ambient background (pulsing Niblit mark)')}
         {toggle('reduceMotion', 'Reduce animations')}{toggle('showRaw', 'Open raw diagnostics by default')}
       </fieldset><fieldset><legend>Live runtime views</legend>
         {toggle('liveUpdates', 'Automatically update runtime views')}
@@ -34,6 +47,6 @@ export default function SettingsPage() {
         <p>Confirmation does not grant backend authorization. Trading stays under Lean validation and Core policy.</p>
         <p>Credentials are not stored in these preferences. Workspace, memory location, and service ports are reported below.</p>
       </fieldset></div>
-      <div className="toolbar-actions"><button type="submit">Save settings</button><button type="button" onClick={() => { setDraft({ ...defaultPreferences }); setMessage('Defaults selected. Save to apply.'); }}>Restore defaults</button><span role="status">{message}</span></div>
+      <div className="toolbar-actions"><button type="submit">Save settings</button><button type="button" onClick={() => { setDraft({ ...defaultPreferences }); applyAppearance(defaultPreferences); setMessage('Defaults selected. Save to apply.'); }}>Restore defaults</button><span role="status">{message}</span></div>
     </form><SubsystemPanel section="settings" title="Active runtime configuration" /></div>;
 }

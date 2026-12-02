@@ -1,6 +1,6 @@
 from pathlib import Path
 
-path = Path(r"C:\Users\Riyaad\Documents\GitHub\niblit-ui\src\pages\ChatPage.tsx")
+path = Path(r"D:\NiblitAIOS\repositories\niblit-ui\src\pages\ChatPage.tsx")
 source = path.read_text(encoding="utf-8")
 original = source
 

@@ -1,0 +1,23 @@
+/* Ubuntu + iOS + Samsung One UI + VS Code hybrid panel & desk pet animation */
+.niblit-workbench {
+  --bg-vscode: #12161f;
+  --card-ios-ubuntu: #19202e;
+  --pill-oneui: #232d40;
+  --border-subtle: rgba(148, 163, 184, 0.22);
+  background: var(--bg-vscode);
+  border: 1px solid var(--border-subtle);
+  border-radius: 22px;
+}
+
+.niblit-desk-monitor.active {
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+}
+
+.niblit-desk-pet.working .niblit-pet-paws {
+  animation: niblit-paw-type 0.38s ease-in-out infinite alternate;
+}
+
+@keyframes niblit-paw-type {
+  0% { transform: translate(0px, 0px); }
+  100% { transform: translate(2px, -3px); }
+}

@@ -1,0 +1,51 @@
+/* Ubuntu + iOS + Samsung One UI + VS Code hybrid theme tokens & console surfaces */
+:root {
+  --niblit-vscode-bg: #12161f;
+  --niblit-vscode-rail: #0d1118;
+  --niblit-ubuntu-glass: #19202e;
+  --niblit-oneui-pill: #232d40;
+  --niblit-ios-border: rgba(148, 163, 184, 0.22);
+  --niblit-ink-primary: #f1f5f9;
+  --niblit-ink-muted: #94a3b8;
+  --niblit-accent-teal: #14b8a6;
+  --niblit-accent-indigo: #6366f1;
+  --niblit-radius-panel: 22px;
+  --niblit-radius-pill: 999px;
+}
+
+.niblit-hybrid-shell {
+  background: var(--niblit-vscode-bg);
+  color: var(--niblit-ink-primary);
+  border: 1px solid var(--niblit-ios-border);
+  border-radius: var(--niblit-radius-panel);
+}
+
+.niblit-console-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.niblit-console-card {
+  background: var(--niblit-ubuntu-glass);
+  border: 1px solid var(--niblit-ios-border);
+  border-radius: var(--niblit-radius-panel);
+  padding: 16px 20px;
+}
+
+.niblit-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--niblit-oneui-pill);
+  border: 1px solid var(--niblit-ios-border);
+  border-radius: var(--niblit-radius-pill);
+  padding: 6px 14px;
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .niblit-desk-pet.working .niblit-pet-paws {
+    animation: none;
+  }
+}

@@ -1638,3 +1638,290 @@ html[data-reduced-motion=true] *,html[data-reduced-motion=true] *::before,html[d
 }
 .chat-tool-trace__approval .chat-tool-trace__deny { color: var(--text-dim); }
 .chat-tool-trace__approval button:disabled { opacity: .5; cursor: wait; }
+
+/* Desktop Commander integration (read-only observation) */
+/* The shell's sidebars can squeeze this panel below the global 250px track,
+   which made the snapshot grid overflow its own container. Size the tracks
+   from the panel's width instead of the viewport. */
+.desktop-commander-panel { min-width: 0; }
+.desktop-commander-panel .snapshot-grid { grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); }
+.desktop-commander-panel .catalogue-table { display: block; overflow-x: auto; }
+.desktop-commander-panel .dc-state {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 10px; border-radius: 999px; font-size: 11px;
+  letter-spacing: 0.06em; text-transform: uppercase;
+  border: 1px solid var(--border2); color: var(--text-dim);
+}
+.dc-state--live { color: var(--success); border-color: rgba(16,185,129,0.45); background: var(--success-dim); }
+.dc-state--stale { color: var(--warning); border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.1); }
+.dc-state--invalid { color: var(--danger); border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.1); }
+.dc-state--pending { color: var(--text-dim); }
+.dc-detail { margin-top: 18px; }
+.dc-detail h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); }
+.dc-detail p { margin: 0 0 8px; }
+.dc-class {
+  display: inline-block; padding: 1px 8px; border-radius: 6px;
+  font-family: var(--mono); font-size: 11px; border: 1px solid var(--border2);
+}
+.dc-class--fact { color: var(--success); border-color: rgba(16,185,129,0.45); }
+.dc-class--derived { color: var(--info); border-color: rgba(96,165,250,0.45); }
+.dc-class--stale { color: var(--warning); border-color: rgba(245,158,11,0.45); }
+.dc-class--unknown, .dc-class--inference { color: var(--violet); border-color: rgba(167,139,250,0.45); }
+.dc-class--invalid { color: var(--danger); border-color: rgba(239,68,68,0.45); }
+
+
+/* ==========================================================================
+   R23.1 — live ambient backdrop and interface transparency
+   The backdrop is one fixed decorative layer behind the app frame. Interface
+   transparency is expressed with color-mix over the theme's own surface
+   tokens, so text never fades and the palette is unchanged.
+   ========================================================================== */
+:root {
+  --ui-transparency: 0.3;
+  --ui-opacity: 0.7;
+  --ambient-strength: 0.415;
+}
+
+.app-shell { position: relative; }
+.app-shell > :is(.header-bar, .shell-body, .status-bar) { position: relative; z-index: 1; }
+
+.ambient-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 18% 12%, rgba(59, 130, 246, 0.10), transparent 55%),
+    radial-gradient(circle at 82% 88%, rgba(167, 139, 250, 0.09), transparent 58%),
+    var(--base-bg);
+  opacity: var(--ambient-strength);
+  transition: opacity 240ms ease;
+}
+html[data-ambient=off] .ambient-backdrop { display: none; }
+
+.ambient-backdrop__field { position: absolute; border-radius: 50%; filter: blur(46px); }
+.ambient-backdrop__field--blue {
+  width: 70vmax; height: 70vmax; left: -20vmax; top: -24vmax;
+  background: radial-gradient(circle, rgba(59, 130, 246, 0.30), transparent 65%);
+  animation: ambient-drift 28s ease-in-out infinite;
+}
+.ambient-backdrop__field--violet {
+  width: 64vmax; height: 64vmax; right: -22vmax; bottom: -26vmax;
+  background: radial-gradient(circle, rgba(167, 139, 250, 0.28), transparent 65%);
+  animation: ambient-drift 34s ease-in-out infinite reverse;
+}
+.ambient-backdrop__grid {
+  position: absolute; inset: 0;
+  background-image:
+    linear-gradient(rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(circle at 50% 45%, #000, transparent 72%);
+}
+.ambient-backdrop__mark {
+  position: absolute; left: 50%; top: 50%;
+  width: min(46vmin, 460px); aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  opacity: 0.62;
+}
+.ambient-backdrop__mark svg { width: 100%; height: 100%; overflow: visible; }
+.ambient-ring { fill: none; stroke: url(#niblit-ambient-stroke); transform-origin: 100px 100px; }
+.ambient-ring--outer { stroke-width: 1; opacity: 0.32; animation: ambient-ring-pulse 7s ease-in-out infinite; }
+.ambient-ring--mid { stroke-width: 1.5; opacity: 0.48; animation: ambient-ring-pulse 7s ease-in-out infinite 0.9s; }
+.ambient-mark {
+  fill: none; stroke: url(#niblit-ambient-stroke); stroke-width: 3.2;
+  stroke-linecap: round; stroke-linejoin: round;
+  filter: drop-shadow(0 0 12px rgba(99, 102, 241, 0.55));
+  transform-origin: 100px 100px;
+  animation: ambient-mark-pulse 6s ease-in-out infinite;
+}
+.ambient-core {
+  fill: url(#niblit-ambient-core); transform-origin: 100px 100px;
+  animation: ambient-core-pulse 4s ease-in-out infinite;
+}
+@keyframes ambient-mark-pulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.985); }
+  50% { opacity: 1; transform: scale(1.02); }
+}
+@keyframes ambient-ring-pulse {
+  0%, 100% { opacity: 0.22; transform: scale(0.97); }
+  50% { opacity: 0.60; transform: scale(1.03); }
+}
+@keyframes ambient-core-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
+}
+@keyframes ambient-drift {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(4vmax, 3vmax, 0) scale(1.06); }
+}
+
+/* Translucent frame surfaces. Each keeps its own theme token, only alpha moves. */
+html[data-ambient=on] .app-shell { background: transparent; }
+html[data-ambient=on] .shell-body {
+  background: color-mix(in srgb, var(--border) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] .header-bar {
+  background: color-mix(in srgb, var(--rail) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] .side-nav {
+  background: color-mix(in srgb, var(--nav-bg) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] .workspace {
+  background: color-mix(in srgb, var(--workspace-bg) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] .context-panel {
+  background: color-mix(in srgb, var(--context-bg) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] .status-bar {
+  background: color-mix(in srgb, var(--shell-bg) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] .panel {
+  background: color-mix(in srgb, var(--surface2) calc(var(--ui-opacity) * 100%), transparent);
+}
+html[data-ambient=on] :is(.header-bar, .side-nav, .context-panel, .status-bar) {
+  backdrop-filter: blur(18px) saturate(125%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+}
+
+/* Hybrid workstation layer: Ubuntu clarity, iOS restraint, One UI reach and VS Code precision. */
+:root {
+  --hybrid-radius-card: 20px;
+  --hybrid-radius-control: 999px;
+  --hybrid-inspector-width: 280px;
+}
+.ops-page {
+  border-radius: var(--hybrid-radius-card);
+}
+.ops-header {
+  align-items: center;
+  gap: 18px;
+}
+.ops-tabs {
+  border-radius: var(--hybrid-radius-control);
+  padding: 4px;
+  background: color-mix(in srgb, var(--surface2, #172033) 82%, transparent);
+  border: 1px solid var(--border2, rgba(148,163,184,.22));
+}
+.ops-tab {
+  border-radius: var(--hybrid-radius-control);
+}
+.md-card {
+  border-radius: var(--hybrid-radius-card);
+  border-color: color-mix(in srgb, var(--border2, #475569) 70%, transparent);
+  box-shadow: 0 12px 30px rgba(0,0,0,.10);
+}
+.ops-btn {
+  border-radius: var(--hybrid-radius-control);
+}
+.niblit-desk-pet {
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--surface2, #172033) calc((1 - var(--ui-transparency, .3)) * 100%), transparent);
+  box-shadow: 0 16px 38px rgba(0,0,0,.14);
+}
+.context-panel--inspector {
+  border-left: 1px solid var(--border2, rgba(148,163,184,.2));
+}
+.status-bar {
+  min-height: 34px;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 1080px) {
+  :root { --hybrid-inspector-width: 240px; }
+  .context-panel--inspector { width: var(--hybrid-inspector-width); }
+}
+@media (max-width: 760px) {
+  .ops-tabs {
+    display: flex;
+    overflow-x: auto;
+    max-width: 100%;
+    border-radius: 16px;
+    scrollbar-width: thin;
+  }
+  .ops-tab { flex: 0 0 auto; min-height: 40px; }
+  .md-grid { grid-template-columns: minmax(0, 1fr); }
+  .niblit-desk-pet { align-items: flex-start; }
+  .status-bar { padding-bottom: env(safe-area-inset-bottom, 0px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ops-tab, .ops-btn, .md-card, .niblit-desk-pet { transition: none !important; }
+}
+
+/* Global hybrid shell ergonomics */
+.header-bar {
+  border-bottom: 1px solid color-mix(in srgb, var(--border2, #475569) 62%, transparent);
+  backdrop-filter: blur(18px) saturate(125%);
+}
+.header-pill, .observe-badge, .context-toggle {
+  border-radius: 999px;
+  min-height: 28px;
+}
+.nav-item { border-radius: 14px; }
+.nav-item--active { box-shadow: inset 2px 0 0 var(--accent, #818cf8); }
+.workspace__surface { min-width: 0; }
+.context-panel--inspector {
+  min-width: 0;
+  width: var(--hybrid-inspector-width, 280px);
+  background: color-mix(in srgb, var(--context-bg, #111827) calc(var(--ui-opacity, .7) * 100%), transparent);
+  backdrop-filter: blur(20px) saturate(125%);
+}
+@media (max-width: 760px) {
+  .shell-body { display: block; min-width: 0; }
+  .side-nav {
+    position: fixed;
+    z-index: 30;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    height: calc(66px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 8px env(safe-area-inset-bottom, 0px);
+    border: 0;
+    border-top: 1px solid var(--border2, rgba(148,163,184,.24));
+    background: color-mix(in srgb, var(--nav-bg, #111827) 88%, transparent);
+    backdrop-filter: blur(22px) saturate(135%);
+  }
+  .side-nav .launcher-link, .side-nav .nav__footer, .side-nav .nav-section__label { display: none; }
+  .side-nav .nav { display: flex; gap: 4px; overflow-x: auto; height: 100%; scrollbar-width: none; }
+  .side-nav .nav::-webkit-scrollbar { display: none; }
+  .side-nav .nav-section { display: contents; }
+  .side-nav .nav-item {
+    display: flex;
+    flex: 0 0 72px;
+    min-width: 72px;
+    min-height: 54px;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    padding: 5px 4px;
+    border-radius: 14px;
+  }
+  .side-nav .nav-item__body { display: block; text-align: center; }
+  .side-nav .nav-item__label { font-size: 10px; }
+  .side-nav .nav-item__sub, .side-nav .nav-item__rail { display: none; }
+  .side-nav .nav-item--active { box-shadow: inset 0 2px 0 var(--accent, #818cf8); }
+  .workspace { min-width: 0; padding-bottom: 78px; }
+  .context-panel--inspector { display: none; }
+  .status-bar { display: none; }
+  .header-bar { min-height: 52px; padding-inline: 12px; }
+  .niblit-tagline { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .header-bar, .nav-item, .header-pill, .observe-badge, .context-toggle { transition: none !important; }
+}
+
+/* Market Desk component mapping */
+.ops-tabs > button, .ops-tabs [role="tab"] { border-radius: 999px; }
+.md-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.md-actions .ops-btn, .ops-btn { min-height: 36px; border-radius: 999px; }
+.md-input, .ops-select { min-height: 40px; border-radius: 12px; }
+.md-account, .md-hyp { border-radius: 18px; border-color: var(--border2, rgba(148,163,184,.22)); }
+.md-hyp { background: color-mix(in srgb, var(--surface2, #172033) 86%, transparent); }
+.md-table { overflow: auto; border-radius: 16px; }
+.md-stat { border-radius: 14px; }
+@media (max-width: 760px) {
+  .md-actions .ops-btn { min-height: 42px; }
+  .md-kv { grid-template-columns: minmax(0,1fr); }
+  .md-table { max-width: 100%; }
+}

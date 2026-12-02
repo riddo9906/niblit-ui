@@ -1,8 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the Niblit main window",
-  "windows": ["main"],
+  "description": "Default capability for the Niblit main application webview. Browser workspace child webviews (labels browser-*) are deliberately excluded: remote page content must never receive Tauri IPC.",
+  "windows": ["main", "niblit-console-bountyforge", "niblit-console-governed-mcp", "niblit-console-doctor", "niblit-console-auth-command"],
+  "webviews": ["main", "niblit-console-bountyforge", "niblit-console-governed-mcp", "niblit-console-doctor", "niblit-console-auth-command"],
   "permissions": [
     "core:default",
     "shell:allow-open"

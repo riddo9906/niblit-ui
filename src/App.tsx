@@ -1,9 +1,14 @@
 import { Suspense, lazy } from 'react';
-import { Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes } from 'react-router-dom';
 import AppShell from './components/AppShell';
 import { EventBusProvider } from './events/eventBus';
 import { RuntimeStoreProvider } from './state/runtimeStore';
 
+const LauncherPage = lazy(() => import('./pages/LauncherPage'));
+const SearchPage = lazy(() => import('./pages/SearchPage'));
+const ActivityPage = lazy(() => import('./pages/ActivityPage'));
+const DesktopCommanderPage = lazy(() => import('./pages/DesktopCommanderPage'));
+const DomainWorkspacePage = lazy(() => import('./pages/DomainWorkspacePage'));
 const OverviewPage = lazy(() => import('./pages/OverviewPage'));
 const CognitivePage = lazy(() => import('./pages/CognitivePage'));
 const InferencePage = lazy(() => import('./pages/InferencePage'));
@@ -15,15 +20,32 @@ const TradingPage = lazy(() => import('./pages/TradingPage'));
 const CommandsPage = lazy(() => import('./pages/CommandsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const ArchitecturePage = lazy(() => import('./pages/ArchitecturePage'));
+const ControlPlanePage = lazy(() => import('./pages/ControlPlanePage'));
+const MarketDeskPage = lazy(() => import('./pages/MarketDeskPage'));
+const IntelPage = lazy(() => import('./pages/IntelPage'));
+const BrowserPage = lazy(() => import('./pages/BrowserPage'));
+const CapabilitiesPage = lazy(() => import('./pages/CapabilitiesPage'));
+const ConsoleHubPage = lazy(() => import('./consoles/ConsoleHubPage'));
+const ConsoleWindowPage = lazy(() => import('./consoles/ConsoleWindowPage'));
 
 function App() {
+  const requestedConsole = new URLSearchParams(window.location.search).get('console');
+  const consoleRoute = ['bountyforge', 'governed-mcp', 'doctor', 'auth-command'].includes(requestedConsole ?? '')
+    ? requestedConsole
+    : null;
   return (
     <EventBusProvider>
       <RuntimeStoreProvider>
         <AppShell>
           <Suspense fallback={<div className="panel">Loading view…</div>}>
             <Routes>
-              <Route path="/" element={<OverviewPage />} />
+              <Route path="/" element={consoleRoute ? <Navigate to={`/console/${consoleRoute}`} replace /> : <LauncherPage />} />
+              <Route path="/overview" element={<OverviewPage />} />
+              <Route path="/search" element={<SearchPage />} />
+              <Route path="/activity" element={<ActivityPage />} />
+              <Route path="/desktop" element={<DesktopCommanderPage />} />
+              <Route path="/workspace/:id" element={<DomainWorkspacePage />} />
+              <Route path="/models" element={<ControlPlanePage />} />
               <Route path="/cognitive" element={<CognitivePage />} />
               <Route path="/inference" element={<InferencePage />} />
               <Route path="/execution" element={<ExecutionPage />} />
@@ -34,6 +56,13 @@ function App() {
               <Route path="/commands" element={<CommandsPage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/architecture" element={<ArchitecturePage />} />
+              <Route path="/control" element={<ControlPlanePage />} />
+              <Route path="/market" element={<MarketDeskPage />} />
+              <Route path="/intel" element={<IntelPage />} />
+              <Route path="/browser" element={<BrowserPage />} />
+              <Route path="/capabilities" element={<CapabilitiesPage />} />
+              <Route path="/consoles" element={<ConsoleHubPage />} />
+              <Route path="/console/:consoleId" element={<ConsoleWindowPage />} />
             </Routes>
           </Suspense>
         </AppShell>

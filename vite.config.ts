@@ -31,6 +31,8 @@ export default defineConfig(({ mode }) => {
       },
       proxy: {
         '/api': { target: apiTarget, changeOrigin: true },
+        '/control': { target: apiTarget, changeOrigin: true },
+        '/market': { target: apiTarget, changeOrigin: true },
         '/chat': { target: apiTarget, changeOrigin: true },
         '/health': { target: apiTarget, changeOrigin: true },
         '/memory': { target: apiTarget, changeOrigin: true },
