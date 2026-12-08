@@ -25,14 +25,14 @@ describe('api origin resolution', () => {
     vi.stubGlobal('window', {
       location: {
         protocol: 'https:',
-        hostname: 'niblit.tail9bfde8.ts.net',
-        origin: 'https://niblit.tail9bfde8.ts.net:8443',
+        hostname: 'niblit.example-tailnet.ts.net',
+        origin: 'https://niblit.example-tailnet.ts.net:8443',
       },
     });
     const api = await import('../config/api');
-    expect(api.getApiBaseUrl()).toBe('https://niblit.tail9bfde8.ts.net:8443');
-    expect(api.getCloudBaseUrl()).toBe('https://niblit.tail9bfde8.ts.net:8443');
-    expect(api.apiUrl('/health')).toBe('https://niblit.tail9bfde8.ts.net:8443/health');
+    expect(api.getApiBaseUrl()).toBe('https://niblit.example-tailnet.ts.net:8443');
+    expect(api.getCloudBaseUrl()).toBe('https://niblit.example-tailnet.ts.net:8443');
+    expect(api.apiUrl('/health')).toBe('https://niblit.example-tailnet.ts.net:8443/health');
   });
 
   it('keeps loopback for a localhost desktop page', async () => {

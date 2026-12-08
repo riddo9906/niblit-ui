@@ -7,6 +7,13 @@ export default defineConfig(({ mode }) => {
   // 8080 is Freqtrade's UI and 8000 is not a Niblit service listener.
   const apiTarget = env.VITE_NIBLIT_API_URL || 'http://127.0.0.1:8801';
   const cloudTarget = env.VITE_NIBLIT_CLOUD_URL || 'http://127.0.0.1:8791';
+  // Extra Host headers to accept. Behind a private gateway the dev server
+  // sees the gateway host and rejects it unless it is listed here. No machine
+  // identity is committed: supply it via NIBLIT_UI_ALLOWED_HOSTS.
+  const extraAllowedHosts = (env.NIBLIT_UI_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((host) => host.trim())
+    .filter(Boolean);
   const output = process.env.NIBLIT_UI_DIST_DIR;
 
   return {
@@ -15,7 +22,7 @@ export default defineConfig(({ mode }) => {
       ? `${process.env.NIBLIT_BUILD_WORK_DIR}/vite-cache` : undefined } : {}),
     server: {
       port: Number(env.NIBLIT_UI_PORT || 5173),
-      allowedHosts: ['niblit.tail9bfde8.ts.net', 'localhost', '127.0.0.1'],
+      allowedHosts: ['localhost', '127.0.0.1', ...extraAllowedHosts],
       watch: {
         ignored: [
           '**/src-tauri/target/**',
