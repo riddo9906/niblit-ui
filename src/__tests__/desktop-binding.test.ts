@@ -17,3 +17,29 @@ it('recovers after temporary unavailability without changing the approved bindin
  const m=await import('../runtimeBinding');m.installDesktopBinding(value);await expect(window.fetch(value.core_url+'/api/status')).rejects.toThrow('offline');expect((await window.fetch(value.core_url+'/api/status')).ok).toBe(true);expect(m.desktopBinding()?.core_url).toBe(value.core_url);
 });
 it('rejects nonlocal endpoints and incomplete identity',async()=>{const m=await import('../runtimeBinding');expect(()=>m.installDesktopBinding({...value,core_url:'http://example.com'})).toThrow();expect(()=>m.installDesktopBinding({...value,instance:''})).toThrow();});
+const bridge=(json:string|undefined)=>{ (window as Window & {NiblitAndroid?:{desktopBindingJson?:()=>string}}).NiblitAndroid={desktopBindingJson:()=>json??''}; };
+it.runIf(Boolean(process.env.NIBLIT_LIVE_BINDING))('accepts the live binding an owning Core reports',async()=>{const live=JSON.parse(process.env.NIBLIT_LIVE_BINDING as string);const m=await import('../runtimeBinding');m.installDesktopBinding(live);expect(m.desktopBinding()?.core_pid).toBe(live.core_pid);expect(m.desktopBinding()?.instance).toBe(live.instance);expect(m.desktopBinding()?.core_url).toBe(live.core_url);});
+it('installs the binding supplied by the Android mirror WebView',async()=>{bridge(JSON.stringify(value));const m=await import('../runtimeBinding');await m.initializeDesktopBinding();expect(m.desktopBinding()?.core_url).toBe(value.core_url);expect(m.desktopBinding()?.core_pid).toBe(value.core_pid);});
+it('leaves the honest unbound state without a bridge or with an empty one',async()=>{bridge('');const m=await import('../runtimeBinding');await m.initializeDesktopBinding();expect(m.desktopBinding()).toBeUndefined();});
+it('fails closed on a malformed or unapproved Android binding',async()=>{bridge('{not json');const m=await import('../runtimeBinding');await expect(m.initializeDesktopBinding()).rejects.toThrow('not valid JSON');expect(m.desktopBinding()).toBeUndefined();bridge(JSON.stringify({...value,core_url:'http://example.com'}));expect(()=>m.installDesktopBinding(JSON.parse(JSON.stringify({...value,core_url:'http://example.com'})))).toThrow();bridge(JSON.stringify({...value,core_pid:0}));expect(()=>m.installDesktopBinding(JSON.parse(JSON.stringify({...value,core_pid:0})))).toThrow();bridge(JSON.stringify({...value,instance:''}));expect(()=>m.installDesktopBinding(JSON.parse(JSON.stringify({...value,instance:''})))).toThrow();});
+it('routes the Android mirror through the operator-approved remote transport',async()=>{
+ const raw=vi.mocked(window.fetch);raw.mockResolvedValueOnce(new Response(JSON.stringify({service:'niblit',core_bound:true,process_id:123,desktop_instance:value.instance}))).mockResolvedValueOnce(new Response('{}'));
+ bridge(JSON.stringify({...value,core_url:'https://niblit.example.ts.net',cloud_url:undefined}));
+ const m=await import('../runtimeBinding');await m.initializeDesktopBinding();
+ expect(m.desktopBinding()?.core_url).toBe('https://niblit.example.ts.net');
+ expect(m.desktopBinding()?.cloud_url).toBeUndefined();
+ const api=await import('../config/api');
+ expect(api.getApiBaseUrl()).toBe('https://niblit.example.ts.net');
+ expect(api.getCloudBaseUrl()).toBe('');
+ expect(api.CLOUD_BASE_URL_CONFIGURED).toBe(false);
+ await window.fetch('https://niblit.example.ts.net/api/status');
+ expect(raw.mock.calls[0][0]).toBe('https://niblit.example.ts.net/health');
+});
+it('refuses a remote mirror transport that is not https or is not a plain origin',async()=>{
+ const m=await import('../runtimeBinding');
+ for(const bad of ['http://niblit.example.ts.net:8801','https://user:pw@niblit.example.ts.net','https://niblit.example.ts.net/core']){
+  bridge(JSON.stringify({...value,core_url:bad}));
+  await expect(m.initializeDesktopBinding()).rejects.toThrow('Invalid runtime binding');
+  expect(m.desktopBinding()).toBeUndefined();
+ }
+});

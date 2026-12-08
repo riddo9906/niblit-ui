@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { RuntimeStoreProvider } from '../state/runtimeStore';
+import { LiveDesktopProvider } from '../state/liveDesktopStore';
 import AppShell from '../components/AppShell';
 
 /**
@@ -15,9 +16,11 @@ describe('AppShell render (AIOS frame)', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <RuntimeStoreProvider>
-          <AppShell>
-            <div id="workspace-child">workspace content</div>
-          </AppShell>
+          <LiveDesktopProvider>
+            <AppShell>
+              <div id="workspace-child">workspace content</div>
+            </AppShell>
+          </LiveDesktopProvider>
         </RuntimeStoreProvider>
       </MemoryRouter>
     );
@@ -55,9 +58,11 @@ describe('AppShell render (AIOS frame)', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <RuntimeStoreProvider>
-          <AppShell>
-            <div id="child">ok</div>
-          </AppShell>
+          <LiveDesktopProvider>
+            <AppShell>
+              <div id="child">ok</div>
+            </AppShell>
+          </LiveDesktopProvider>
         </RuntimeStoreProvider>
       </MemoryRouter>
     );

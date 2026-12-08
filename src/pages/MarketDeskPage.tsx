@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { apiUrl } from '../config/api';
 import {
   marketApi,
   type CorrelationPayload,
@@ -15,6 +16,7 @@ import { useResource } from '../lib/useResource';
 import { EmptyState, SectionHeader } from '../components/ui/States';
 import { StatusDot } from '../components/ui/StatusDot';
 import { cn } from '../lib/utils';
+import GovernedExecutionPanel from '../components/GovernedExecutionPanel';
 
 /**
  * Market Desk.
@@ -31,8 +33,68 @@ const MODES: Array<MarketPolicy['execution_mode']> = ['observe', 'manual'];
 export default function MarketDeskPage() {
   const [tab, setTab] = useState<Tab>('overview');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [tradingMode, setTradingMode] = useState<'paper' | 'demo' | 'live'>('paper');
+  const [mt5Verify, setMt5Verify] = useState<Record<string, any> | null>(null);
   const overview = useResource(() => marketApi.overview(), { intervalMs: 20000 });
   const account = useResource(() => marketApi.account(), { intervalMs: 20000 });
+
+  const refreshMt5AndMode = useCallback(async () => {
+    try {
+      // Mode is read through Core, which forwards to Cloud with its own
+      // server-side token. The browser never holds that token.
+      const [mRes, aRes] = await Promise.all([
+        fetch(apiUrl('/api/trading/governed/mode')),
+        fetch(apiUrl('/market/account'), { signal: AbortSignal.timeout(15000) }),
+      ]);
+      if (mRes.ok) {
+        const m = await mRes.json();
+        if (m.mode === 'paper' || m.mode === 'demo' || m.mode === 'live') setTradingMode(m.mode);
+      }
+      if (aRes.ok) {
+        const a = await aRes.json();
+        const mt5 = a?.mt5 ?? {};
+        setMt5Verify({
+          connected: Boolean(mt5.connected ?? a?.connected),
+          account_mode: mt5.mode ?? a?.mode ?? 'unknown',
+          equity: mt5.equity ?? a?.equity,
+          currency: mt5.currency ?? a?.currency,
+          error: mt5.error ?? a?.error,
+        });
+      }
+    } catch {
+      /* fail-soft: observation stays visible; governed control reports its own blocker */
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMt5AndMode();
+  }, [refreshMt5AndMode]);
+
+  const switchTradingMode = useCallback(async (nextMode: 'paper' | 'demo' | 'live') => {
+    if (nextMode === 'live' && typeof window !== 'undefined' && !window.confirm('Switch to LIVE trading mode? Orders still require explicit niblit-core approval and exclude 622748453.')) {
+      return;
+    }
+    try {
+      const r = await fetch(apiUrl('/api/trading/governed/mode'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: nextMode, confirm_live: nextMode === 'live' }),
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        const detail = d?.detail;
+        throw new Error(
+          typeof detail === 'string'
+            ? detail
+            : detail?.detail ?? detail?.code ?? `HTTP ${r.status}`,
+        );
+      }
+      setTradingMode(d.mode);
+      setFeedback({ kind: 'ok', text: `Trading mode switched to ${String(d.mode).toUpperCase()} (dispatched=false, 622748453 excluded)` });
+    } catch (exc) {
+      setFeedback({ kind: 'error', text: `Mode switch failed — ${exc instanceof Error ? exc.message : String(exc)}` });
+    }
+  }, []);
 
   const act = useCallback(async (label: string, work: () => Promise<unknown>) => {
     setFeedback({ kind: 'ok', text: `${label}…` });
@@ -61,24 +123,36 @@ export default function MarketDeskPage() {
           <h1 className="ops-title">Market desk</h1>
           <p className="ops-sub">Data provenance, concurrent hypotheses, risk gating and supervised demo execution.</p>
         </div>
-        {(account.data || overview.data) && (
-          <div className="md-account">
-            <StatusDot kind={(account.data ?? overview.data?.account)?.connected
-              ? ((account.data ?? overview.data?.account)?.mode === 'demo' ? 'ok' : 'danger')
-              : 'danger'} />
-            <span>
-              {(account.data ?? overview.data?.account)?.connected
+        <div className="md-account" style={{ flexWrap: 'wrap' }}>
+          <StatusDot kind={(mt5Verify?.connected || (account.data ?? overview.data?.account)?.connected)
+            ? ((mt5Verify?.account_mode ?? (account.data ?? overview.data?.account)?.mode) === 'demo' ? 'ok' : 'warn')
+            : 'danger'} />
+          <span>
+            {mt5Verify?.connected
+              ? `MT5 ${mt5Verify.account_mode ?? 'verified'} · equity ${mt5Verify.equity ?? '—'} ${mt5Verify.currency ?? ''}`
+              : (account.data ?? overview.data?.account)?.connected
                 ? `${(account.data ?? overview.data?.account)?.mode ?? 'account'} · equity ${(account.data ?? overview.data?.account)?.equity ?? '—'} ${(account.data ?? overview.data?.account)?.currency ?? ''}`
-                : (account.data ?? overview.data?.account)?.error ?? account.error ?? 'terminal unavailable'}
-            </span>
-            <button type="button" className="ops-btn ops-btn--tiny" onClick={account.reload} disabled={account.loading}>
-              {account.loading ? 'Checking…' : 'Refresh account'}
+                : mt5Verify?.error ?? (account.data ?? overview.data?.account)?.error ?? account.error ?? 'terminal unavailable'}
+          </span>
+          <button type="button" className="ops-btn ops-btn--tiny" onClick={() => { account.reload(); void refreshMt5AndMode(); }} disabled={account.loading}>
+            {account.loading ? 'Checking…' : 'Verify MT5'}
+          </button>
+          <span className="ops-tab__meta">Mode: {tradingMode.toUpperCase()}</span>
+          {(['paper', 'demo', 'live'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              className={cn('ops-btn ops-btn--tiny', tradingMode === m && 'ops-tab--active')}
+              onClick={() => void switchTradingMode(m)}
+            >
+              {m}
             </button>
-          </div>
-        )}
+          ))}
+        </div>
       </header>
 
       {feedback && <div className={cn('ops-feedback', `ops-feedback--${feedback.kind}`)} role="status">{feedback.text}</div>}
+      <GovernedExecutionPanel />
       {overview.error && <EmptyState kind="unavailable" title="Market engine unreachable" hint={overview.error} />}
 
       <nav className="ops-tabs" aria-label="Market desk sections">

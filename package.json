@@ -9,7 +9,9 @@
     "preview": "vite preview --host 127.0.0.1",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "node scripts/scoped-build.mjs --tauri"
+    "tauri:build": "node scripts/scoped-build.mjs --tauri",
+    "release:repackage": "node scripts/repackage-release.mjs",
+    "release:stage": "node scripts/repackage-release.mjs --stage-only"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

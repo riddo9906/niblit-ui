@@ -3,15 +3,9 @@ import { useResource } from '../lib/useResource';
 import { controlPlaneApi } from '../services/controlPlaneApi';
 import { fetchRuntimeDoctor } from '../services/doctorApi';
 import type { ServiceRecord } from '../services/controlPlaneApi';
+import { toneFor } from '../config/tone';
+import GuffCouncilPanel from '../components/GuffCouncilPanel';
 import './architecture.css';
-
-function toneFor(value?: string | null): 'ok' | 'warn' | 'bad' | 'muted' {
-  const state = String(value || '').toLowerCase();
-  if (/ready|healthy|available|verified|ok/.test(state)) return 'ok';
-  if (/degraded|warning|partial|pending/.test(state)) return 'warn';
-  if (/failed|error|blocked|unavailable|offline|mismatch/.test(state)) return 'bad';
-  return 'muted';
-}
 
 function StatePill({ value, fallback = 'Not reported' }: { value?: string | null; fallback?: string }) {
   const shown = value || fallback;
@@ -188,6 +182,8 @@ export default function ArchitecturePage() {
           </div>
         )}
       </section>
+
+      <GuffCouncilPanel />
 
       <footer className="arch-footnote">
         <strong>Interpretation rule:</strong> documented architecture, configured topology and live health are separate evidence classes.

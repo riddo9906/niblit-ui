@@ -124,6 +124,23 @@ export interface CapabilityStatus {
   unavailable: string[];
 }
 
+export interface ProviderRecord {
+  provider: string;
+  available: boolean;
+  reason: string | null;
+  model: string | null;
+}
+
+export interface ProviderReport {
+  contract: string;
+  active: string | null;
+  providers: ProviderRecord[];
+  available: number;
+  total: number;
+  probed_at: string;
+  error?: string;
+}
+
 export interface AuditEntry {
   seq: number;
   at: string;
@@ -227,4 +244,5 @@ export const controlPlaneApi = {
     }),
   audit: (limit = 100) => request<{ entries: AuditEntry[] }>(`/control/audit?limit=${limit}`),
   listeners: () => request<{ listeners: Array<{ host: string; port: number; pid: number | null }> }>('/control/listeners'),
+  providers: () => request<ProviderReport>('/control/providers'),
 };

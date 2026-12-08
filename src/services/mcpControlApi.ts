@@ -50,6 +50,22 @@ export interface WorkspaceSelectionSettings {
   approval_binding: Record<string, string | boolean>;
 }
 
+export interface McpDeclaredEndpoint {
+  server_id: string;
+  source: string;
+  scheme: string | null;
+  host: string | null;
+  kind: 'loopback' | 'tunnel' | 'remote' | 'invalid';
+  path: string;
+}
+
+export interface McpEndpointPosture {
+  declared: McpDeclaredEndpoint[];
+  counts: Record<string, number>;
+  gateway_probe: { url: string; reachable: boolean };
+  mismatch_flags: string[];
+}
+
 export interface McpGatewayStatus {
   gateway_url: string;
   healthz_http_status: number | null;
@@ -68,6 +84,7 @@ export interface McpGatewayStatus {
   gateway_state: 'healthy' | 'degraded' | 'offline';
   configured_process_profile: string | null;
   configured_tool_count: number | null;
+  endpoint_posture?: McpEndpointPosture;
   live_tool_count: number | null;
   live_tool_count_state: string;
   connected_sessions: { state: string; detail: string };
@@ -149,6 +166,52 @@ export interface McpDesktopApproval {
   status: string;
 }
 
+export interface TaskControlSignature {
+  challenge_id: string;
+  decision: 'approve' | 'reject' | 'approve_once' | 'deny';
+  signature_der_b64: string;
+  signer_public_key_fingerprint: string;
+  signed_at: number;
+}
+
+export interface McpEndpointApprovalChallenge {
+  state: 'AWAITING_SIGNED_ENDPOINT_APPROVAL';
+  challenge_id: string;
+  expires_at: number;
+  endpoint_url: string;
+  tunnel_target: string;
+  target_digest: string;
+  backend_default: 'paper';
+  dispatched: false;
+}
+
+export interface McpEndpointApprovalResult {
+  ok?: boolean;
+  changed?: boolean;
+  version?: number;
+  reauthorization_queued?: number;
+  approval_challenge_id?: string;
+  workspace_config_sync?: { ok: boolean; changed?: boolean; reason?: string };
+  backend_default?: 'paper';
+  dispatched?: false;
+  error?: string;
+  reason?: string;
+}
+
+export interface TaskControlResult {
+  state?: string;
+  task_id?: string;
+  action?: string;
+  step?: number | null;
+  challenge_id?: string;
+  expires_at?: number;
+  backend_default?: string;
+  dispatched?: boolean;
+  error?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
 export const mcpControlApi = {
   profiles: () => request<{ profiles: McpClientProfile[]; catalogue: { state: string; resources: string[]; prompts: string[] } }>('/control/mcp/profiles'),
   status: () => request<McpGatewayStatus>('/control/mcp/status'),
@@ -163,13 +226,24 @@ export const mcpControlApi = {
       method: 'PUT',
       body: JSON.stringify({ settings, expected_sha256: expectedSha256, confirm: true }),
     }),
+  createEndpointApprovalChallenge: (endpointUrl: string, tunnelTarget = 'http://127.0.0.1:8795') =>
+    request<McpEndpointApprovalChallenge>('/api/mcp/endpoints/challenge', {
+      method: 'POST', body: JSON.stringify({ endpoint_url: endpointUrl, tunnel_target: tunnelTarget }),
+    }),
+  submitEndpointApproval: (payload: {
+    challenge_id: string; endpoint_url: string; tunnel_target?: string;
+    decision: 'approve' | 'reject'; signature_der_b64: string;
+    signer_public_key_fingerprint: string; signed_at: number;
+  }) => request<McpEndpointApprovalResult>('/api/mcp/endpoints/approve', {
+    method: 'POST', body: JSON.stringify(payload),
+  }),
   taskControl: (
     taskId: string,
     action: 'authorize' | 'approve' | 'run' | 'resume' | 'pause' | 'cancel' | 'recover',
     step?: number,
-    confirmed = false,
-  ) => request<Record<string, unknown>>(`/api/tasks/${encodeURIComponent(taskId)}/control`, {
+    signature?: TaskControlSignature,
+  ) => request<TaskControlResult>(`/api/tasks/${encodeURIComponent(taskId)}/control`, {
     method: 'POST',
-    body: JSON.stringify({ action, confirmed, ...(step === undefined ? {} : { step }) }),
+    body: JSON.stringify({ action, ...(step === undefined ? {} : { step }), ...(signature ?? {}) }),
   }),
 };

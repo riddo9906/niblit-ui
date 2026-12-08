@@ -83,8 +83,17 @@ interface TraceList {
   total?: number;
 }
 
+interface LlmProviders {
+  active: string | null;
+  providers: Array<{ provider: string; available: boolean; reason?: string | null; model?: string | null }>;
+  available: number;
+  total: number;
+  error?: string;
+}
+
 function SystemSection() {
   const capabilities = useEndpoint<Capabilities>('/control/capabilities');
+  const llm = useEndpoint<LlmProviders>('/control/providers');
   const internet = useEndpoint<InternetCapabilities>('/internet/capabilities');
   const desktop = useEndpoint<{ available: boolean; workspace: { root: string | null }; tool_count: number }>('/desktop-commander/status');
   const { layerStatus } = useRuntimeStore();
@@ -118,7 +127,23 @@ function SystemSection() {
           </>
         )}
       </Block>
-      <Block title="Providers" error={internet.error}>
+      <Block title="LLM providers" error={llm.data?.error ?? llm.error}>
+        <Row label="Active" value={llm.data?.active ?? 'not reported'} />
+        <Row label="Available" value={llm.data ? `${llm.data.available}/${llm.data.total}` : 'probing…'}
+             tone={llm.data ? (llm.data.available > 0 ? 'ok' : 'warn') : undefined} />
+        <ul className="insp-list">
+          {(llm.data?.providers ?? []).map((provider) => (
+            <li key={provider.provider}>
+              <span className={cn('insp-dot', provider.available ? 'insp-dot--ok' : 'insp-dot--bad')} />
+              <code>{provider.provider}</code>
+              <span className="insp-list__detail">
+                {provider.available ? `available${provider.model ? ` · ${provider.model}` : ''}` : provider.reason || 'unavailable'}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </Block>
+      <Block title="Research providers" error={internet.error}>
         <ul className="insp-list">
           {(internet.data?.providers ?? []).map((provider) => (
             <li key={provider.provider}>

@@ -45,6 +45,7 @@ export async function sendAgenticChat(
   model: string,
   signal?: AbortSignal,
   requestId: string = crypto.randomUUID(),
+  workspaceId: string = 'chat',
 ): Promise<AgenticChatResponse> {
   const preferences = readPreferences();
   const response = await fetch(apiUrl('/v1/inference/chat'), {
@@ -54,6 +55,7 @@ export async function sendAgenticChat(
       request_id: requestId,
       model,
       messages,
+      workspace_id: workspaceId,
       stream: false,
       temperature: preferences.temperature,
       max_tokens: preferences.maxTokens,

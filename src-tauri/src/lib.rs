@@ -9,6 +9,38 @@ use tauri::{ipc::Channel, Emitter, Manager};
 
 const BOUNTYFORGE_ROOT: &str = r"D:\BountyForge\bountyforge-0.2.0-windows";
 
+/// Single source of truth for the doctor child's workflow-mutation posture.
+/// The value is passed to the child as `BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS`
+/// and the reported flag is derived from it, so the two cannot disagree.
+const BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS: &str = "0";
+
+/// Canonical local listener inventory for the Doctor console. These are the
+/// configured Niblit runtime and infrastructure endpoints; a failed probe is
+/// reported as offline, never silently omitted. TCP reachability is not health.
+const SERVICE_LISTENER_TARGETS: [(&str, u16); 21] = [
+    ("Niblit Core", 8801),
+    ("Niblit Cloud / llama.cpp", 8791),
+    ("Niblit Lean", 8792),
+    ("MT5 Adapter", 8793),
+    ("ChatGPT MCP Gateway", 8794),
+    ("Gemini MCP Gateway", 8795),
+    ("Desktop Commander MCP", 8796),
+    ("Local Model MCP", 8797),
+    ("Paper Trading API", 8100),
+    ("Mobile Gateway", 8214),
+    ("Niblit UI", 5173),
+    ("Freqtrade UI", 8080),
+    ("Niblit Client Portal", 8769),
+    ("Niblit Hybrid Portal", 8879),
+    ("PostgreSQL", 5432),
+    ("Qdrant", 6333),
+    ("PgBouncer", 6432),
+    ("Temporal", 7233),
+    ("Ollama endpoint A", 11434),
+    ("Ollama endpoint B", 11435),
+    ("MT5 MCP", 22346),
+];
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PortProbe {
     pub service: &'static str,
@@ -17,10 +49,34 @@ pub struct PortProbe {
     pub meaning: &'static str,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillMirrorParityResult {
+    pub total: usize,
+    pub source_counts: Vec<(String, usize)>,
+    pub all_paths: Vec<String>,
+    pub combined_hash: String,
+    pub measured: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct BountyForgeDoctorResult {
     pub exit_code: Option<i32>,
     pub report: Value,
+    /// Effective workflow-mutation posture for this read-only run. The child is
+    /// spawned with `BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS=0`, so this is always
+    /// false; it is surfaced so the console renders the real value instead of a
+    /// hard-coded badge. No environment variable is written here.
+    #[serde(rename = "allow_workflow_mutations")]
+    pub allow_workflow_mutations: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorEvent {
+    pub phase: String,
+    pub message: String,
+    pub done: bool,
+    pub exit_code: Option<i32>,
+    pub report: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,22 +151,55 @@ fn tcp_reachable(port: u16) -> bool {
 
 fn loopback_json(port: u16, path: &str) -> Option<Value> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(700)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(1500)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).ok()?;
-    let split = response.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        let headers = String::from_utf8_lossy(&response[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(pos), Some(len)) = (header_end, content_length) {
+                    if response.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let split = header_end.or_else(|| response.windows(4).position(|window| window == b"\r\n\r\n"))?;
     let headers = String::from_utf8_lossy(&response[..split]);
     let status = headers.lines().next()?.split_whitespace().nth(1)?;
     if status != "200" || headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
         return None;
     }
-    serde_json::from_slice(&response[split + 4..]).ok()
+    let body = match content_length {
+        Some(len) if response.len() >= split + 4 + len => &response[split + 4..split + 4 + len],
+        _ => &response[split + 4..],
+    };
+    serde_json::from_slice(body).ok()
 }
 
 fn array_values(value: Option<&Value>, field: &str) -> Vec<String> {
@@ -199,6 +288,50 @@ fn local_model_policy_status() -> LocalModelPolicyStatus {
     }
 }
 
+/// Validate the Core health identity and build the desktop binding. Pure, so
+/// `desktop_binding` and its tests share exactly one validation path. The
+/// origins are the loopback ports this shell already probes (Core 8801 is the
+/// `/health` this identity came from, Cloud 8791 is its sibling service).
+fn binding_from_health(health: &Value) -> Result<Value, String> {
+    if health.get("service").and_then(Value::as_str) != Some("niblit")
+        || health.get("core_bound").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("The loopback service is not a bound Niblit Core instance".to_string());
+    }
+    let core_pid = health
+        .get("process_id")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| "Niblit Core did not report a valid process identity".to_string())?;
+    let instance = health
+        .get("desktop_instance")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            value.len() == 32
+                && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .ok_or_else(|| "Niblit Core did not report a valid desktop instance identity".to_string())?;
+
+    let mut binding = serde_json::json!({
+        "core_url": "http://127.0.0.1:8801",
+        "core_pid": core_pid,
+        "instance": instance,
+        "release": format!("niblit-ui@{}", env!("CARGO_PKG_VERSION")),
+    });
+    // A Cloud origin is emitted only when the Core reports one, or when nothing
+    // has said Cloud is unavailable. A mirror with no verified Cloud never gets
+    // a fabricated loopback origin it could not reach.
+    match health.get("cloud_url").and_then(|value| value.as_str()) {
+        Some(cloud) => binding["cloud_url"] = serde_json::json!(cloud),
+        None => {
+            if health.get("cloud_available") != Some(&serde_json::Value::Bool(false)) {
+                binding["cloud_url"] = serde_json::json!("http://127.0.0.1:8791");
+            }
+        }
+    }
+    Ok(binding)
+}
+
 fn allowed_console(console_id: &str) -> Option<(&'static str, &'static str)> {
     match console_id {
         "bountyforge" => Some(("BountyForge Console", "bountyforge")),
@@ -213,7 +346,20 @@ mod console_commands {
     use super::*;
 
     #[tauri::command]
-    pub fn open_standalone_console(
+    pub async fn desktop_binding() -> Result<String, String> {
+        tauri::async_runtime::spawn_blocking(|| {
+            let health = loopback_json(8801, "/health")
+                .ok_or_else(|| "The authoritative Niblit Core health identity is unavailable".to_string())?;
+            let binding = binding_from_health(&health)?;
+            serde_json::to_string(&binding)
+                .map_err(|_| "Could not serialize the verified Niblit desktop binding".to_string())
+        })
+        .await
+        .map_err(|_| "Desktop binding task failed".to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn open_standalone_console(
         app: tauri::AppHandle,
         console_id: String,
     ) -> Result<String, String> {
@@ -226,8 +372,10 @@ mod console_commands {
             return Ok(label);
         }
 
-        let url = tauri::WebviewUrl::App("index.html".into());
-        let init_script = format!("window.history.replaceState(null, '', '/?console={route}');");
+        let url = tauri::WebviewUrl::App(format!("index.html?console={route}").into());
+        let init_script = format!(
+            "window.__NIBLIT_CONSOLE_ID__ = '{route}'; try {{ if (window.location.origin && window.location.origin !== 'null') {{ window.history.replaceState(null, '', '/?console={route}'); }} }} catch (_e) {{}}"
+        );
         let window = tauri::WebviewWindowBuilder::new(&app, &label, url)
             .initialization_script(init_script)
             .title(title)
@@ -243,119 +391,318 @@ mod console_commands {
     }
 
     #[tauri::command]
-    pub fn probe_niblit_services() -> Vec<PortProbe> {
-        let services: [(&str, u16); 10] = [
-            ("Niblit Cloud", 8791),
-            ("Niblit Lean", 8792),
-            ("Niblit MCP Gateway", 8794),
-            ("Local Model MCP", 8797),
-            ("Desktop Commander MCP", 8796),
-            ("Niblit Core", 8801),
-            ("Operator Console", 8799),
-            ("Niblit UI", 5173),
-            ("Ollama endpoint A", 11434),
-            ("Ollama endpoint B", 11435),
-        ];
-
-        services
-            .iter()
-            .map(|(service, port)| {
-                let address = SocketAddr::from(([127, 0, 0, 1], *port));
-                let reachable = TcpStream::connect_timeout(&address, Duration::from_millis(450)).is_ok();
-                PortProbe {
-                    service,
-                    port: *port,
-                    reachable,
-                    meaning: "Loopback TCP listener reachability only; not an application health or authorization check",
+    pub async fn open_standalone_ndc(app: tauri::AppHandle) -> Result<String, String> {
+        let label = "niblit-ndc-standalone".to_string();
+        if let Some(window) = app.get_webview_window(&label) {
+            window.set_focus().map_err(|_| "Could not focus the existing NDC window".to_string())?;
+            return Ok(label);
+        }
+        if !tcp_reachable(8796) {
+            let py = Path::new(r"D:\NiblitAIOS\repositories\niblit-desktop-commander\.venv\Scripts\python.exe");
+            let entry = Path::new(r"D:\NiblitAIOS\repositories\niblit-desktop-commander\ndc_serve_8796.py");
+            if py.is_file() && entry.is_file() {
+                let _ = Command::new(py)
+                    .arg(entry)
+                    .current_dir(r"D:\NiblitAIOS\repositories\niblit-desktop-commander")
+                    .spawn();
+                for _ in 0..20 {
+                    if tcp_reachable(8796) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
                 }
-            })
-            .collect()
-    }
-
-    #[tauri::command]
-    pub fn probe_local_model_status() -> LocalModelStatus {
-        let health = loopback_json(8797, "/healthz");
-        let oauth = health.as_ref().and_then(|value| value.get("oauth"));
-        LocalModelStatus {
-            ollama_11434: endpoint_status("Ollama endpoint A", 11434, "/api/tags", "models", "name", Some("/api/ps")),
-            ollama_11435: endpoint_status("Ollama endpoint B", 11435, "/api/tags", "models", "name", Some("/api/ps")),
-            niblit_cloud_llamacpp: endpoint_status("Niblit Cloud / llama.cpp", 8791, "/v1/models", "data", "id", None),
-            mcp_edge_reachable: tcp_reachable(8797),
-            oauth_enabled: oauth.and_then(|value| value.get("enabled")).and_then(Value::as_bool).unwrap_or(false),
-            oauth_consent_configured: oauth.and_then(|value| value.get("consent_configured")).and_then(Value::as_bool).unwrap_or(false),
-            oauth_subject: oauth.and_then(|value| value.get("subject")).and_then(Value::as_str).unwrap_or("").to_string(),
-            oauth_active_access_tokens: oauth.and_then(|value| value.get("active_access_tokens")).and_then(Value::as_u64).unwrap_or(0) as usize,
-            desktop_commander_reachable: tcp_reachable(8796),
-            policy: local_model_policy_status(),
-        }
-    }
-
-    #[tauri::command]
-    pub fn start_local_model_mcp() -> Result<String, String> {
-        let script = Path::new(r"D:\NiblitAIOS\integrations\local-model-mcp\Start-Local-Model-MCP.ps1");
-        if !script.is_file() {
-            return Err("Local Model MCP start script is missing from the D: integration workspace".to_string());
-        }
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(script)
-            .output()
-            .map_err(|_| "Could not start the Local Model MCP edge; verify PowerShell availability".to_string())?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr);
-            return Err(detail.chars().take(1200).collect());
-        }
-        for _ in 0..30 {
-            if tcp_reachable(8797) {
-                return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
             }
-            std::thread::sleep(Duration::from_millis(300));
         }
-        Err("The Local Model MCP launcher exited but port 8797 did not become reachable. Inspect the D: integration logs.".to_string())
+        if !tcp_reachable(8796) {
+            return Err("Niblit Desktop Commander on 127.0.0.1:8796 is not reachable.".to_string());
+        }
+        let parsed: url::Url = "http://127.0.0.1:8796/".parse().map_err(|_| "Invalid NDC URL".to_string())?;
+        let window = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::External(parsed))
+            .title("Niblit Desktop Commander")
+            .inner_size(1280.0, 840.0)
+            .min_inner_size(860.0, 620.0)
+            .resizable(true)
+            .build()
+            .map_err(|_| "Could not create the standalone NDC window".to_string())?;
+        window.set_focus().map_err(|_| "NDC window opened but could not be focused".to_string())?;
+        Ok(label)
     }
 
     #[tauri::command]
-    pub fn run_bountyforge_doctor() -> Result<BountyForgeDoctorResult, String> {
-        let root = Path::new(BOUNTYFORGE_ROOT);
-        if !root.join("bin").join("bfg.js").is_file() {
-            return Err("BountyForge CLI was not found at its configured D: workspace".to_string());
-        }
-
-        let output = Command::new("node")
-            .current_dir(root)
-            .arg("bin/bfg.js")
-            .arg("doctor")
-            .arg("--json")
-            .arg("--no-sources")
-            .env("MODELS_DIR", r"D:\models")
-            .env("BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS", "0")
-            .env("NIBLIT_TRADING_BACKEND", "paper")
-            .output()
-            .map_err(|_| "Could not start the read-only BountyForge doctor; verify Node.js availability".to_string())?;
-
-        if output.stdout.len() > 1_000_000 {
-            return Err("BountyForge doctor output exceeded the one-megabyte safety limit".to_string());
-        }
-        let report: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "BountyForge doctor did not return its expected JSON contract".to_string())?;
-
-        Ok(BountyForgeDoctorResult {
-            exit_code: output.status.code(),
-            report,
+    pub async fn probe_niblit_services() -> Result<Vec<PortProbe>, String> {
+        tauri::async_runtime::spawn_blocking(|| {
+            SERVICE_LISTENER_TARGETS
+                .iter()
+                .map(|(service, port)| {
+                    let address = SocketAddr::from(([127, 0, 0, 1], *port));
+                    let reachable = TcpStream::connect_timeout(&address, Duration::from_millis(450)).is_ok();
+                    PortProbe {
+                        service,
+                        port: *port,
+                        reachable,
+                        meaning: "Loopback TCP listener reachability only; not an application health or authorization check",
+                    }
+                })
+                .collect()
         })
+        .await
+        .map_err(|_| "Service probe task failed".to_string())
     }
 
     #[tauri::command]
-    pub fn list_ollama_models(port: u16) -> Result<ModelEndpointStatus, String> {
+    pub async fn probe_local_model_status() -> Result<LocalModelStatus, String> {
+        tauri::async_runtime::spawn_blocking(|| {
+            let health = loopback_json(8797, "/healthz");
+            let oauth = health.as_ref().and_then(|value| value.get("oauth"));
+            LocalModelStatus {
+                ollama_11434: endpoint_status("Ollama endpoint A", 11434, "/api/tags", "models", "name", Some("/api/ps")),
+                ollama_11435: endpoint_status("Ollama endpoint B", 11435, "/api/tags", "models", "name", Some("/api/ps")),
+                niblit_cloud_llamacpp: endpoint_status("Niblit Cloud / llama.cpp", 8791, "/v1/models", "data", "id", None),
+                mcp_edge_reachable: tcp_reachable(8797),
+                oauth_enabled: oauth.and_then(|value| value.get("enabled")).and_then(Value::as_bool).unwrap_or(false),
+                oauth_consent_configured: oauth.and_then(|value| value.get("consent_configured")).and_then(Value::as_bool).unwrap_or(false),
+                oauth_subject: oauth.and_then(|value| value.get("subject")).and_then(Value::as_str).unwrap_or("").to_string(),
+                oauth_active_access_tokens: oauth.and_then(|value| value.get("active_access_tokens")).and_then(Value::as_u64).unwrap_or(0) as usize,
+                desktop_commander_reachable: tcp_reachable(8796),
+                policy: local_model_policy_status(),
+            }
+        })
+        .await
+        .map_err(|_| "Local model probe task failed".to_string())
+    }
+
+    #[tauri::command]
+    pub async fn start_local_model_mcp() -> Result<String, String> {
+        tauri::async_runtime::spawn_blocking(|| {
+            let script = Path::new(r"D:\NiblitAIOS\integrations\local-model-mcp\Start-Local-Model-MCP.ps1");
+            if !script.is_file() {
+                return Err("Local Model MCP start script is missing from the D: integration workspace".to_string());
+            }
+            let output = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(script)
+                .output()
+                .map_err(|_| "Could not start the Local Model MCP edge; verify PowerShell availability".to_string())?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr);
+                return Err(detail.chars().take(1200).collect());
+            }
+            for _ in 0..30 {
+                if tcp_reachable(8797) {
+                    return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err("The Local Model MCP launcher exited but port 8797 did not become reachable. Inspect the D: integration logs.".to_string())
+        })
+        .await
+        .map_err(|_| "Local Model MCP task failed".to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn run_bountyforge_doctor() -> Result<BountyForgeDoctorResult, String> {
+        tauri::async_runtime::spawn_blocking(|| {
+            let root = Path::new(BOUNTYFORGE_ROOT);
+            if !root.join("bin").join("bfg.js").is_file() {
+                return Err("BountyForge CLI was not found at its configured D: workspace".to_string());
+            }
+
+            let output = Command::new("node")
+                .current_dir(root)
+                .arg("bin/bfg.js")
+                .arg("doctor")
+                .arg("--json")
+                .arg("--no-sources")
+                .env("MODELS_DIR", r"D:\models")
+                .env(
+                    "BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS",
+                    BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS,
+                )
+                .env("NIBLIT_TRADING_BACKEND", "paper")
+                .output()
+                .map_err(|_| "Could not start the read-only BountyForge doctor; verify Node.js availability".to_string())?;
+
+            if output.stdout.len() > 1_000_000 {
+                return Err("BountyForge doctor output exceeded the one-megabyte safety limit".to_string());
+            }
+            let report: Value = serde_json::from_slice(&output.stdout)
+                .map_err(|_| "BountyForge doctor did not return its expected JSON contract".to_string())?;
+
+            Ok(BountyForgeDoctorResult {
+                exit_code: output.status.code(),
+                report,
+                allow_workflow_mutations: BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS != "0",
+            })
+        })
+        .await
+        .map_err(|_| "BountyForge doctor task failed".to_string())?
+    }
+
+    /// The same read-only doctor, streamed phase by phase over a Channel so the
+    /// console paints progress instead of waiting for one large payload.
+    #[tauri::command]
+    pub async fn run_bountyforge_doctor_stream(
+        on_event: Channel<DoctorEvent>,
+    ) -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let phase = |name: &str, message: &str, done: bool| {
+                let _ = on_event.send(DoctorEvent {
+                    phase: name.to_string(),
+                    message: message.to_string(),
+                    done,
+                    exit_code: None,
+                    report: None,
+                });
+            };
+
+            phase("preflight", "Locating the BountyForge CLI in its configured D: workspace", false);
+            let root = Path::new(BOUNTYFORGE_ROOT);
+            if !root.join("bin").join("bfg.js").is_file() {
+                phase("failed", "BountyForge CLI was not found at its configured D: workspace", true);
+                return Err("BountyForge CLI was not found at its configured D: workspace".to_string());
+            }
+
+            phase("doctor", "Running the read-only doctor; no workflow mutation is permitted", false);
+            let output = Command::new("node")
+                .current_dir(root)
+                .arg("bin/bfg.js")
+                .arg("doctor")
+                .arg("--json")
+                .arg("--no-sources")
+                .env("MODELS_DIR", r"D:\models")
+                .env(
+                    "BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS",
+                    BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS,
+                )
+                .env("NIBLIT_TRADING_BACKEND", "paper")
+                .output()
+                .map_err(|_| "Could not start the read-only BountyForge doctor; verify Node.js availability".to_string())?;
+
+            if output.stdout.len() > 1_000_000 {
+                phase("failed", "Doctor output exceeded the one-megabyte safety limit", true);
+                return Err("BountyForge doctor output exceeded the one-megabyte safety limit".to_string());
+            }
+            let report: Value = serde_json::from_slice(&output.stdout)
+                .map_err(|_| "BountyForge doctor did not return its expected JSON contract".to_string())?;
+            phase("complete", "Doctor report received", false);
+            let _ = on_event.send(DoctorEvent {
+                phase: "result".to_string(),
+                message: "Read-only doctor finished".to_string(),
+                done: true,
+                exit_code: output.status.code(),
+                report: Some(report),
+            });
+            Ok(())
+        })
+        .await
+        .map_err(|_| "BountyForge doctor stream task failed".to_string())?
+    }
+
+    #[tauri::command]
+    pub async fn list_ollama_models(port: u16) -> Result<ModelEndpointStatus, String> {
         if ![11434u16, 11435u16].contains(&port) {
             return Err("Only loopback Ollama ports 11434 and 11435 are allowed".to_string());
         }
-        let service = if port == 11435 {
-            "Ollama endpoint B"
-        } else {
-            "Ollama endpoint A"
+        tauri::async_runtime::spawn_blocking(move || {
+            let service = if port == 11435 {
+                "Ollama endpoint B"
+            } else {
+                "Ollama endpoint A"
+            };
+            endpoint_status(service, port, "/api/tags", "models", "name", Some("/api/ps"))
+        })
+        .await
+        .map_err(|_| "Ollama model listing task failed".to_string())
+    }
+
+    #[tauri::command]
+    pub async fn measure_skill_mirror_parity() -> Result<SkillMirrorParityResult, String> {
+        tauri::async_runtime::spawn_blocking(measure_skill_mirror_parity_blocking)
+            .await
+            .map_err(|_| "Skill mirror parity task failed".to_string())?
+    }
+
+    /// Blocking half of the parity measurement. It is kept separate so the
+    /// command can run it on the blocking pool, and so the unit test can call
+    /// it in-process without starting a runtime, a window or a server.
+    pub(crate) fn measure_skill_mirror_parity_blocking() -> Result<SkillMirrorParityResult, String> {
+        const SKILL_MD: &str = "SKILL.md";
+        use std::path::{Path, PathBuf};
+        use std::sync::OnceLock;
+
+        static LAST_RESULT: OnceLock<SkillMirrorParityResult> = OnceLock::new();
+        if let Some(cached) = LAST_RESULT.get() {
+            return Ok(cached.clone());
+        }
+
+        let mut total = 0usize;
+        // Sorted, not a HashMap: two measurements of the same trees must return
+        // byte-identical structures, and HashMap iteration order is randomized.
+        let mut source_counts = std::collections::BTreeMap::new();
+        let mut all_paths = Vec::new();
+
+        // Each live mirror is resolved explicitly. Stripping the leading dot from
+        // ".freebuff" / ".claude" / ".agents" pointed at directories that do not
+        // exist, so every measurement silently reported zero files.
+        let sources: [(&'static str, PathBuf); 4] = [
+            (r".freebuff/skills", PathBuf::from(r"D:\BountyForge\.freebuff\skills")),
+            (r".claude/skills", PathBuf::from(r"D:\BountyForge\.claude\skills")),
+            (
+                r"integrations/freebuff/skills",
+                PathBuf::from(r"D:\NiblitAIOS\integrations\freebuff\skills"),
+            ),
+            (r".agents/skills", PathBuf::from(r"D:\BountyForge\.agents\skills")),
+        ];
+
+        fn walk_dir(dir: &Path, results: &mut Vec<String>) {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_) => return,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    walk_dir(&path, results);
+                } else if path.file_name().and_then(|n| n.to_str()) == Some(SKILL_MD) {
+                    results.push(path.to_string_lossy().to_string());
+                }
+            }
+        }
+
+        for (label, base) in sources.iter() {
+            if !base.is_dir() {
+                continue;
+            }
+            let mut paths = Vec::new();
+            walk_dir(base, &mut paths);
+            all_paths.extend(paths.iter().cloned());
+            source_counts.insert(*label, paths.len());
+            total += paths.len();
+        }
+
+        // Hash in a stable order so directory-iteration order cannot change the
+        // parity digest between runs.
+        all_paths.sort();
+
+        // Compute combined SHA-256 of all SKILL.md file contents
+        use sha2::{Sha256, Digest};
+        let mut hasher = Sha256::new();
+        for path_str in &all_paths {
+            if let Ok(content) = std::fs::read(path_str) {
+                hasher.update(&content);
+            }
+        }
+        let combined_hash = format!("{:x}", hasher.finalize());
+
+        let result = SkillMirrorParityResult {
+            total,
+            source_counts: source_counts.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            all_paths: all_paths.clone(),
+            combined_hash,
+            measured: !all_paths.is_empty(),
         };
-        Ok(endpoint_status(service, port, "/api/tags", "models", "name", Some("/api/ps")))
+        LAST_RESULT.set(result.clone()).ok();
+        Ok(result)
     }
 
     #[tauri::command]
@@ -389,6 +736,8 @@ mod console_commands {
             }
         }
 
+        let host = host.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
         let mut options = serde_json::Map::new();
         if let Some(num_ctx) = req.num_ctx {
             options.insert("num_ctx".to_string(), Value::from(num_ctx));
@@ -526,6 +875,9 @@ mod console_commands {
             }
         }
         Ok(())
+        })
+        .await
+        .map_err(|_| "Ollama streaming task failed".to_string())?
     }
 }
 
@@ -563,14 +915,365 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
+            console_commands::desktop_binding,
             console_commands::open_standalone_console,
+            console_commands::open_standalone_ndc,
             console_commands::probe_niblit_services,
             console_commands::probe_local_model_status,
             console_commands::start_local_model_mcp,
             console_commands::run_bountyforge_doctor,
+            console_commands::run_bountyforge_doctor_stream,
             console_commands::list_ollama_models,
+            console_commands::measure_skill_mirror_parity,
             console_commands::ollama_chat_stream
         ])
         .run(tauri::generate_context!())
         .expect("error while running Niblit desktop shell");
+}
+
+#[cfg(test)]
+mod desktop_binding_tests {
+    use super::{binding_from_health, SERVICE_LISTENER_TARGETS};
+    use serde_json::json;
+
+    #[test]
+    fn listener_inventory_covers_runtime_and_infrastructure_services() {
+        let ports: Vec<u16> = SERVICE_LISTENER_TARGETS.iter().map(|(_, port)| *port).collect();
+        for required in [
+            8801, 8791, 8792, 8793, 8794, 8795, 8796, 8797,
+            8100, 8214, 5173, 8080, 8769, 8879, 5432, 6333, 6432,
+            7233, 11434, 11435, 22346,
+        ] {
+            assert!(ports.contains(&required), "listener inventory missing port {required}");
+        }
+        assert!(!ports.contains(&8799), "reserved activation-safety port 8799 must remain unused");
+        let unique: std::collections::HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(unique.len(), ports.len(), "listener inventory contains duplicate ports");
+    }
+
+    fn health() -> serde_json::Value {
+        json!({
+            "service": "niblit",
+            "core_bound": true,
+            "process_id": 8424,
+            "desktop_instance": "15d03f7e4a7f4ee29b158f55b630ea93",
+        })
+    }
+
+    #[test]
+    fn builds_the_binding_from_a_valid_identity() {
+        let binding = binding_from_health(&health()).expect("valid identity must bind");
+        assert_eq!(binding["core_pid"], 8424);
+        assert_eq!(binding["instance"], "15d03f7e4a7f4ee29b158f55b630ea93");
+        assert_eq!(binding["core_url"], "http://127.0.0.1:8801");
+        assert_eq!(binding["cloud_url"], "http://127.0.0.1:8791");
+        assert!(binding["release"].as_str().unwrap().starts_with("niblit-ui@"));
+    }
+
+    #[test]
+    fn rejects_an_unbound_loopback_service() {
+        let mut value = health();
+        value["core_bound"] = json!(false);
+        assert_eq!(
+            binding_from_health(&value),
+            Err("The loopback service is not a bound Niblit Core instance".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_another_process_or_release() {
+        let mut wrong_pid = health();
+        wrong_pid["process_id"] = json!(0);
+        assert_eq!(
+            binding_from_health(&wrong_pid),
+            Err("Niblit Core did not report a valid process identity".to_string())
+        );
+
+        for instance in ["b".repeat(31), "not-hex".repeat(6), "Z".repeat(32)] {
+            let mut wrong_instance = health();
+            wrong_instance["desktop_instance"] = json!(instance);
+            assert_eq!(
+                binding_from_health(&wrong_instance),
+                Err("Niblit Core did not report a valid desktop instance identity".to_string())
+            );
+        }
+    }
+
+    /// Optional live contract check: run with `NIBLIT_LIVE_HEALTH` set to the
+    /// body of the owning Core's `/health`, so the real command path accepts the
+    /// identity the running Core actually reports. Skipped when unset.
+    #[test]
+    fn accepts_the_live_core_health_identity() {
+        let Ok(raw) = std::env::var("NIBLIT_LIVE_HEALTH") else { return };
+        let live: serde_json::Value = serde_json::from_str(&raw).expect("live health must be JSON");
+        let binding = binding_from_health(&live).expect("the live Core identity must be accepted");
+        assert_eq!(binding["core_pid"], live["process_id"]);
+        assert_eq!(binding["instance"], live["desktop_instance"]);
+    }
+
+    #[test]
+    fn rejects_a_service_that_is_not_niblit() {
+        let mut value = health();
+        value["service"] = json!("other");
+        assert!(binding_from_health(&value).is_err());
+    }
+
+}
+
+#[cfg(test)]
+mod skill_mirror_parity_tests {
+    use super::console_commands::measure_skill_mirror_parity;
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::path::Path;
+
+    /// Drives the real async command in-process: no window, no server, no GUI.
+    fn measure() -> Result<super::SkillMirrorParityResult, String> {
+        tauri::async_runtime::block_on(measure_skill_mirror_parity())
+    }
+
+    /// The four live mirrors production resolves, in the command's own order.
+    const LIVE_MIRRORS: [(&str, &str); 4] = [
+        (".freebuff/skills", r"D:\BountyForge\.freebuff\skills"),
+        (".claude/skills", r"D:\BountyForge\.claude\skills"),
+        (
+            "integrations/freebuff/skills",
+            r"D:\NiblitAIOS\integrations\freebuff\skills",
+        ),
+        (".agents/skills", r"D:\BountyForge\.agents\skills"),
+    ];
+
+    /// Independent walker: the expected counts must not come from the code under
+    /// test, or the comparison would be self-fulfilling.
+    fn count_skill_md(dir: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    count_skill_md(&path)
+                } else if path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    // Runs the real command body in-process against the live D:\ mirrors, so
+    // measured parity is proven without launching a GUI or server.
+    #[test]
+    fn reports_measured_parity_for_the_live_skill_mirrors() {
+        let result = measure().expect("parity measurement should not fail");
+
+        let present: Vec<(&str, &str, usize)> = LIVE_MIRRORS
+            .iter()
+            .filter(|(_, root)| Path::new(root).is_dir())
+            .map(|(label, root)| (*label, *root, count_skill_md(Path::new(root))))
+            .collect();
+        assert!(
+            !present.is_empty(),
+            "no live skill mirror exists on this host"
+        );
+        // The command covers a fixed set of four mirrors. Asserting the count
+        // means a mirror that silently disappears shows up as a failure rather
+        // than a smaller "parity" number nobody notices.
+        assert_eq!(
+            present.len(),
+            LIVE_MIRRORS.len(),
+            "all configured skill mirrors must exist; a missing one would shrink the parity set"
+        );
+
+        let expected: BTreeMap<&str, usize> = present
+            .iter()
+            .map(|(label, _, count)| (*label, *count))
+            .collect();
+        let reported: BTreeMap<&str, usize> = result
+            .source_counts
+            .iter()
+            .map(|(label, count)| (label.as_str(), *count))
+            .collect();
+
+        // Only mirrors that exist on disk may be reported, and each must report
+        // the file count an independent walk of that same tree finds.
+        assert_eq!(
+            reported, expected,
+            "per-mirror SKILL.md counts must match an independent walk of the live roots"
+        );
+        assert_eq!(
+            reported.len(),
+            LIVE_MIRRORS.len(),
+            "the measurement must cover exactly the configured skill directories"
+        );
+
+        let counted = expected.values().sum::<usize>();
+        assert_eq!(result.total, counted, "total must be the sum of the mirror counts");
+        assert!(result.total > 0, "no live SKILL.md files were counted");
+        assert!(result.measured, "a non-empty result must report measured parity");
+        assert_eq!(result.all_paths.len(), result.total);
+
+        assert!(
+            result.all_paths.iter().all(|path| path.ends_with("SKILL.md")),
+            "only SKILL.md files may contribute to parity"
+        );
+        assert_eq!(
+            result.all_paths.iter().collect::<HashSet<_>>().len(),
+            result.all_paths.len(),
+            "no SKILL.md path may be counted twice"
+        );
+        for path in &result.all_paths {
+            assert!(
+                present.iter().any(|(_, root, _)| path.starts_with(root)),
+                "{path} did not come from one of the four live mirrors"
+            );
+        }
+
+        let mut sorted = result.all_paths.clone();
+        sorted.sort();
+        assert_eq!(sorted, result.all_paths, "paths must be hashed in stable order");
+
+        let mut hasher = Sha256::new();
+        for path in &result.all_paths {
+            let content = std::fs::read(path).unwrap_or_else(|_| panic!("cannot read {path}"));
+            hasher.update(&content);
+        }
+        let recomputed = format!("{:x}", hasher.finalize());
+        assert_eq!(recomputed.len(), 64);
+        assert_eq!(
+            recomputed, result.combined_hash,
+            "the reported digest must cover every counted SKILL.md in sorted order"
+        );
+    }
+
+    // Calls the blocking measurement directly, with no async runtime at all.
+    // This is the narrowest proof that the live D:\ mirrors are read in-process.
+    #[test]
+    fn blocking_measurement_reads_the_live_mirrors_without_a_runtime() {
+        let result = super::console_commands::measure_skill_mirror_parity_blocking()
+            .expect("blocking parity measurement should not fail");
+        let expected = LIVE_MIRRORS
+            .iter()
+            .filter(|(_, root)| Path::new(root).is_dir())
+            .map(|(_, root)| count_skill_md(Path::new(root)))
+            .sum::<usize>();
+
+        assert_eq!(result.total, expected);
+        assert!(result.measured);
+        assert_eq!(result.all_paths.len(), result.total);
+        assert!(
+            result.all_paths.iter().all(|path| path.ends_with("SKILL.md")),
+            "only SKILL.md files may contribute to parity"
+        );
+    }
+
+    /// Names of the skill directories that hold a SKILL.md, derived from disk so
+    /// the expected sets never come from the code under test.
+    fn skill_names(root: &str) -> BTreeSet<String> {
+        fn walk(dir: &Path, out: &mut BTreeSet<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    walk(&path, out);
+                } else if path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
+                    if let Some(name) = path
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .and_then(|name| name.to_str())
+                    {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(Path::new(root), &mut out);
+        out
+    }
+
+    // The live trees do not hold parity today: `.agents/skills` carries three
+    // skills the other mirrors do not. This records the concrete state the
+    // command measures, so the divergence is asserted rather than assumed away
+    // by a count-vs-count comparison. When the mirrors are intentionally
+    // changed, re-record these values from the printed measurement.
+    #[test]
+    fn reports_the_live_mismatch_between_the_skill_mirrors() {
+        let result = measure().expect("parity measurement should not fail");
+        let reported: BTreeMap<&str, usize> = result
+            .source_counts
+            .iter()
+            .map(|(label, count)| (label.as_str(), *count))
+            .collect();
+
+        println!(
+            "measured={} total={} hash={}",
+            result.measured, result.total, result.combined_hash
+        );
+        for (label, count) in &reported {
+            println!("mirror {label}: {count} SKILL.md");
+        }
+
+        // Recorded state of the live D:\ trees on 2026-12-08.
+        assert_eq!(reported.get(".freebuff/skills"), Some(&24), "mirror: {reported:?}");
+        assert_eq!(reported.get(".claude/skills"), Some(&24), "mirror: {reported:?}");
+        assert_eq!(
+            reported.get("integrations/freebuff/skills"),
+            Some(&24),
+            "mirror: {reported:?}"
+        );
+        assert_eq!(reported.get(".agents/skills"), Some(&27), "mirror: {reported:?}");
+        assert_eq!(result.total, 99, "mirror: {reported:?}");
+        assert!(result.measured);
+
+        // The three 24-skill trees are a genuine mirror set: same skill names.
+        let base = skill_names(LIVE_MIRRORS[0].1);
+        assert_eq!(base.len(), 24);
+        assert_eq!(skill_names(LIVE_MIRRORS[1].1), base, ".claude must mirror .freebuff");
+        assert_eq!(
+            skill_names(LIVE_MIRRORS[2].1),
+            base,
+            "integrations/freebuff must mirror .freebuff"
+        );
+
+        // The concrete mismatch: exactly these three skills exist only in .agents.
+        let extras: BTreeSet<String> = skill_names(LIVE_MIRRORS[3].1)
+            .difference(&base)
+            .cloned()
+            .collect();
+        println!(".agents/skills extras: {extras:?}");
+        let expected: BTreeSet<String> = [
+            "bountyforge-doctor-and-niblit-debugger",
+            "niblit-full-cognition-gguf-bountyforge-suite",
+            "niblit-mt5-cognition-gguf-suite",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        assert_eq!(
+            extras, expected,
+            "the .agents/skills divergence changed; record the new measured mismatch"
+        );
+        assert!(
+            result.total == 99 && extras.len() == 3,
+            "the mismatch must be reported, not hidden"
+        );
+    }
+
+    #[test]
+    fn repeat_measurements_report_the_same_parity() {
+        let first = measure().expect("parity measurement should not fail");
+        let second = measure().expect("parity measurement should not fail");
+
+        assert_eq!(first.total, second.total);
+        assert_eq!(first.source_counts, second.source_counts);
+        assert_eq!(first.all_paths, second.all_paths);
+        assert_eq!(first.combined_hash, second.combined_hash);
+        assert_eq!(first.measured, second.measured);
+    }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
   desktopCommanderApi,
   type AuditRecord,
@@ -124,7 +125,21 @@ export default function DesktopCommanderPage() {
             modification is confined to one verified workspace root, enforced at this gateway — not by the UI.
           </p>
         </div>
-        <button type="button" onClick={() => void refresh()} disabled={busy}>Re-check status</button>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <button type="button" onClick={() => void refresh()} disabled={busy}>Re-check status</button>
+          <button
+            type="button"
+            onClick={() => {
+              if (isTauri()) {
+                void invoke('open_standalone_ndc').catch((err) => setError(String(err)));
+              } else {
+                window.open('http://127.0.0.1:8796/', '_blank', 'noreferrer');
+              }
+            }}
+          >
+            Launch Standalone NDC ↗
+          </button>
+        </div>
       </header>
 
       {error && <div className="search-error" role="alert">{error}</div>}

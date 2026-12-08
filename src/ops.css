@@ -192,3 +192,15 @@
   .ops-doctor-failures { font-size: 10px; }
 }
 
+
+@media (max-width: 760px) {
+  .ops-tabs { -webkit-overflow-scrolling: touch; scrollbar-width: none; gap: 4px; padding-bottom: 2px; }
+  .ops-tabs::-webkit-scrollbar { display: none; }
+  .ops-tab { padding: 10px 12px; font-size: 12px; flex: 0 0 auto; }
+  .ops-table { overflow-x: auto; }
+  .ops-row { min-width: 540px; }
+  .ops-audit__row { grid-template-columns: 1fr 1fr; gap: 6px; }
+  .md-grid { grid-template-columns: 1fr; }
+  .md-field { grid-template-columns: 1fr; gap: 4px; }
+  .md-account { width: 100%; justify-content: flex-start; }
+}

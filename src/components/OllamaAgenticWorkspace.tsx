@@ -24,6 +24,7 @@ import {
   streamOllamaChat,
   verifyGovernedTask,
   type OllamaEndpointProbe,
+  type OllamaStreamFrame,
 } from '../services/ollamaAgenticWorkspaceApi';
 import { approveAgentTool, sendAgenticChat, type AgentToolTrace } from '../services/agenticChatApi';
 

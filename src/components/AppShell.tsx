@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { cn } from '../lib/utils';
 import { useRuntimeStore } from '../state/runtimeStore';
+import { useLiveDesktop } from '../state/liveDesktopStore';
 import type { LayerName } from '../types/runtime';
 import { StatusDot, statusKind } from './ui/StatusDot';
 import CommandPalette from './commands/CommandPalette';
@@ -54,6 +55,7 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
       { to: '/market', label: 'Market desk', sub: 'Research & execution', icon: 'trade' },
       { to: '/commands', label: 'Command', sub: 'All capabilities', icon: 'cmd' },
       { to: '/desktop', label: 'Desktop Commander', sub: 'Governed desktop', icon: 'desktop' },
+      { to: '/live', label: 'Live Remote View', sub: 'Stream & control', icon: 'desktop' },
       { to: '/consoles', label: 'Standalone consoles', sub: 'Four operator windows', icon: 'capabilities' },
       { to: '/files', label: 'Files', sub: 'Niblit workspace', icon: 'folder' },
     ],
@@ -63,8 +65,10 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
     label: 'System',
     items: [
       { to: '/overview', label: 'System overview', sub: 'Runtime home', icon: 'overview' },
+      { to: '/desk', label: 'Control desk', sub: 'Readiness & approvals', icon: 'capabilities' },
       { to: '/models', label: 'Models', sub: 'Inventory & roles', icon: 'wave' },
       { to: '/capabilities', label: 'Capabilities', sub: 'MCP, tools & skills', icon: 'capabilities' },
+      { to: '/capabilities?tab=skills', label: 'Skills', sub: 'Instructions & versions', icon: 'capabilities' },
       { to: '/activity', label: 'Activity', sub: 'Traces & spans', icon: 'activity' },
       { to: '/architecture', label: 'Architecture', sub: 'Repositories & layers', icon: 'brain' },
       { to: '/settings', label: 'Settings', sub: 'Connection & preferences', icon: 'cmd' },
@@ -159,6 +163,7 @@ function StatusBar({
   onToggleContext: () => void;
   contextOpen: boolean;
 }) {
+  const { live, showPanel, setShowPanel } = useLiveDesktop();
   return (
     <footer className="status-bar">
       <div className="status-bar__layers">
@@ -174,6 +179,16 @@ function StatusBar({
       </div>
       <div className="status-bar__right">
         <NavLink to="/" className="observe-badge">LAUNCHER</NavLink>
+        <NavLink to="/live" className="observe-badge">LIVE VIEW</NavLink>
+        <button
+          type="button"
+          className="context-toggle"
+          onClick={() => setShowPanel((v) => !v)}
+          aria-pressed={live || showPanel}
+          title="Show or hide the Live Remote Desktop panel across views"
+        >
+          {live || showPanel ? 'Hide Live Panel' : 'Live Panel'}
+        </button>
         <NavLink to="/search" className="observe-badge">SEARCH</NavLink>
         <NavLink to="/browser" className="observe-badge">BROWSER WORKSPACE</NavLink>
         <button

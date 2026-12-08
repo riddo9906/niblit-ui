@@ -5,9 +5,13 @@ import { usePreferences } from '../lib/preferences';
 import {
   CloudChatMessage,
   fetchInferenceModels,
+  fetchModelProviders,
   fetchNativeModelProfile,
+  type ModelProviderEntry,
+  type ModelProviders,
   type NativeModelProfile,
   sendChat,
+  sendChatStream,
   researchReceipt,
   responseText,
   streamInferenceChat,
@@ -19,6 +23,8 @@ import { type ChatAttachment, indexAttachment, documentContext } from '../servic
 import { approveAgentTool, fetchAgentToolCatalog, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
 import DeskPetAvatar from '../components/DeskPetAvatar';
 import OllamaAgenticWorkspace from '../components/OllamaAgenticWorkspace';
+import ChatMarkdown from '../components/chat/ChatMarkdown';
+import ArtifactCard, { type ArtifactRef } from '../components/chat/ArtifactCard';
 
 interface ChatMessage {
   id: string;
@@ -28,6 +34,7 @@ interface ChatMessage {
   streaming?: boolean;
   attachments?: ChatAttachment[];
   toolTrace?: AgentToolTrace[];
+  artifact?: ArtifactRef;
 }
 
 type ChatMode = 'runtime' | 'inference';
@@ -46,6 +53,16 @@ function safeToolArguments(value: unknown): string {
   return JSON.stringify(value, (key, item) =>
     /token|secret|password|credential|api[_-]?key/i.test(key) ? '[REDACTED]' : item, 2,
   ) ?? String(value);
+}
+
+const STALE_REFUSAL_PATTERN =
+  /^(?:i(?:'m| am) sorry,?\s*(?:but )?i (?:can't|cannot|am unable to)\b|i apologize,?\s*(?:but )?i (?:can't|cannot|am unable to)\b)/i;
+
+function isStaleRefusalReply(message: ChatMessage): boolean {
+  if (message.role !== 'assistant' || message.streaming) return false;
+  if (Array.isArray(message.toolTrace) && message.toolTrace.length > 0) return false;
+  const primaryLine = (message.text || '').split('\n\nRetrieved sources:')[0].trim();
+  return STALE_REFUSAL_PATTERN.test(primaryLine);
 }
 
 const examples = [
@@ -98,9 +115,18 @@ export default function ChatPage() {
     fallback?: boolean | null;
     fallbackReason?: string | null;
     requestId?: string | null;
+    // Only ever set from a backend-supplied field; never inferred here.
+    provider?: string | null;
+    chain?: string[] | null;
   } | null>(null);
-  const [chatMode, setChatMode] = useState<ChatMode>('runtime');
+  const [providers, setProviders] = useState<ModelProviders | null>(null);
+  const [streamPhase, setStreamPhase] = useState<{ phase: string; reason: string | null } | null>(null);
+  const [chatMode, setChatMode] = useState<ChatMode>('inference');
   const [busy, setBusy] = useState(false);
+  // A workspace mode, distinct from the model-routing `chatMode` below: Chat
+  // reads as a conversation, Coding exposes the agent tools beside it.
+  const [workspaceMode, setWorkspaceMode] = useState<'chat' | 'coding'>('chat');
+  const [pinned, setPinned] = useState(true);
   const [error, setError] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [activeDocuments, setActiveDocuments] = useState<ChatAttachment[]>([]);
@@ -133,6 +159,7 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
+    void fetchModelProviders().then(setProviders).catch(() => setProviders(null));
     void fetchNativeModelProfile().then(setNativeModelProfile);
     void fetchInferenceModels().then((items) => {
       const ids = items.map((item) => item.id).filter(Boolean);
@@ -140,7 +167,7 @@ export default function ChatPage() {
       if (ids.length > 0) {
         const localModels = ids.filter(id => !id.startsWith('openai/'));
         const preferred = !preferences.defaultModel || preferences.defaultModel === 'niblit'
-          ? 'niblit'
+          ? (localModels.find(id => /qwen2\.5-coder-3b/i.test(id)) || localModels[0] || ids[0])
           : localModels.includes(preferences.defaultModel)
             ? preferences.defaultModel
             : localModels.find(id => /qwen2\.5-coder-3b/i.test(id)) || localModels[0] || ids[0];
@@ -163,9 +190,20 @@ export default function ChatPage() {
     return () => controller.abort();
   }, []);
 
+  // Follow new output only while the reader is already at the bottom; scrolling
+  // up to read an earlier answer is never yanked away by a streaming reply.
   useEffect(() => {
-    logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages]);
+    const log = logRef.current;
+    if (!log || !pinned) return;
+    log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
+  }, [messages, pinned]);
+
+  function onLogScroll() {
+    const log = logRef.current;
+    if (!log) return;
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+    setPinned(atBottom);
+  }
 
   function now(): string {
     return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -217,10 +255,54 @@ export default function ChatPage() {
     }
   }
 
+  /**
+   * Stream one turn through Core's SSE route.
+   *
+   * A provider that really yields chunks produces many `onToken` calls; the
+   * governed pipeline produces exactly one (final) delta and the strip says so.
+   */
+  async function runStreamedChat(text: string, assistantId: string, signal: AbortSignal, documents: ChatAttachment[]) {
+    const requestId = crypto.randomUUID();
+    let accumulated = '';
+    setStreamPhase({ phase: 'accepted', reason: null });
+    const done = await sendChatStream(
+      text,
+      { model: selectedModel || undefined, attachmentIds: documents.map(document => document.id), requestId, useModel: true,
+        workspaceId: workspaceMode === 'coding' ? 'code' : 'chat' },
+      {
+        onStatus: (phase, detail) => setStreamPhase({ phase, reason: typeof detail.reason === 'string' ? detail.reason : null }),
+        onToken: (delta, final) => {
+          accumulated += delta;
+          updateAssistantText(assistantId, accumulated, !final);
+        },
+        onArtifact: (artifact) => setMessages(current => current.map(message =>
+          message.id === assistantId ? { ...message, artifact } : message)),
+        onDone: (info) => {
+          const model = info.niblitModel;
+          setExecutedModel(info.model ?? model?.executed_model ?? null);
+          setExecutedMeta({
+            requested: selectedModel || null,
+            resolved: model?.resolved_model ?? info.model ?? null,
+            fallback: model?.fallback ?? null,
+            fallbackReason: model?.fallback_reason ?? null,
+            requestId: model?.receipt_id ?? null,
+            provider: model?.resolved_provider ?? null,
+            chain: Array.isArray(model?.fallback_chain) ? model?.fallback_chain ?? null : null,
+          });
+          setStreamPhase({ phase: info.streaming ? 'streamed' : 'complete', reason: null });
+        },
+      },
+      signal,
+    );
+    // Preserve partial text on a stop; say so instead of inventing a reply.
+    updateAssistantText(assistantId, accumulated || (done.cancelled ? '[stopped]' : '[no response]'), false);
+  }
+
   async function runRuntimeChat(text: string, assistantId: string, signal: AbortSignal, documents: ChatAttachment[]) {
     const requestId = crypto.randomUUID();
     if (selectedModel === 'niblit' && /^(?:please )?research\b/i.test(text)) researchRef.current = { jobId: requestId, assistantId };
-    const response = await sendChat(text, signal, selectedModel || undefined, documents.map(document => document.id), requestId);
+    const response = await sendChat(text, signal, selectedModel || undefined, documents.map(document => document.id), requestId,
+      workspaceMode === 'coding' ? 'code' : 'chat');
     if (researchCancellationRef.current === assistantId) return;
     if (response.error) {
       setError(response.error);
@@ -229,13 +311,24 @@ export default function ChatPage() {
     const citations = response.document_sources?.map(source => `${source.name}: pages ${source.pages_selected.join(', ')}`).join('; ');
     const cost = response.estimated_cost_usd;
     const usage = cost != null ? `\n\nAPI usage: ${response.usage?.input_tokens ?? '?'} input / ${response.usage?.output_tokens ?? '?'} output tokens (including reasoning). Estimated model charge: $${cost.toFixed(4)}.` : '';
-    const diagnostics=response.assistant==='niblit' ? `\n\n[Niblit · ${response.niblit_model?.generation_performed === false ? 'Core evidence — no model generation' : response.model || 'model unavailable'} · memory ${response.memory_retrieval?.reason === 'not_needed_for_greeting' ? 'not needed for greeting' : response.memory_retrieval?.reason === 'current_runtime_evidence' ? 'not needed for runtime evidence' : response.memory_retrieval?.issues?.length ? 'degraded' : response.memory_retrieval?.enabled ? 'retrieval available' : 'unavailable'} · Core governed]` : '';
-    updateAssistantText(assistantId, (response.reply || response.error || '[no response]') + (citations ? `\n\nDocument excerpts: ${citations}` : '') + usage + diagnostics, false);
+    updateAssistantText(assistantId, (response.reply || response.error || '[no response]') + (citations ? `\n\nDocument excerpts: ${citations}` : '') + usage, false);
+    if (response.tool_trace?.length) {
+      setMessages(current => current.map(message => message.id === assistantId
+        ? { ...message, toolTrace: response.tool_trace }
+        : message));
+    }
+    if (response.artifact) {
+      // The artifact worker generated a real file on this desktop; show it as a
+      // download card instead of a bare path.
+      setMessages((current) => current.map((message) => (
+        message.id === assistantId ? { ...message, artifact: response.artifact } : message
+      )));
+    }
   }
 
   async function runInferenceChat(text: string, assistantId: string, signal: AbortSignal, documents: ChatAttachment[]) {
     const history: CloudChatMessage[] = messages
-      .filter((message) => message.role === 'user' || message.role === 'assistant')
+      .filter((message) => (message.role === 'user' || message.role === 'assistant') && !isStaleRefusalReply(message))
       .map((message) => ({
         role: message.role as 'user' | 'assistant',
         content: message.text,
@@ -267,7 +360,8 @@ export default function ChatPage() {
 
     const requestId = crypto.randomUUID();
     setActiveRequestId(requestId);
-    const result = await sendAgenticChat(history, selectedModel, signal, requestId);
+    const result = await sendAgenticChat(history, selectedModel, signal, requestId,
+      workspaceMode === 'coding' ? 'code' : 'chat');
     void fetchAgentToolCatalog().then(setAgentCatalog).catch(() => undefined);
     const model = result.niblit_model;
     setExecutedModel(model?.executed_model ?? selectedModel);
@@ -278,10 +372,7 @@ export default function ChatPage() {
       fallbackReason: model?.fallback_reason ?? null,
       requestId: result.request_id ?? null,
     });
-    const citations = result.memory_retrieval?.citations?.length
-      ? '\n\nRetrieved sources:\n' + result.memory_retrieval.citations.map(item => '- ' + item).join('\n')
-      : '';
-    updateAssistantText(assistantId, (result.text || '[no response]') + citations, false);
+    updateAssistantText(assistantId, result.text || '[no response]', false);
     setMessages(current => current.map(message =>
       message.id === assistantId
         ? { ...message, toolTrace: result.tool_trace, streaming: false }
@@ -341,6 +432,7 @@ export default function ChatPage() {
     }
     setInput('');
     setError('');
+    setStreamPhase(null);
     setBusy(true);
     const controller = new AbortController();
     abortRef.current = controller;
@@ -363,14 +455,34 @@ export default function ChatPage() {
     setAttachments([]);
 
     try {
-      if (!isCoreRoutedModel(selectedModel) && chatMode === 'inference' && models.length > 0) {
-        await runInferenceChat(text, assistantId, controller.signal, documents);
-      } else {
+      // Chat is the conversation surface and consumes Core's stream. Coding
+      // keeps the governed agentic path (tool traces and approvals). Research
+      // turns stay on /chat because their cancellation is a job receipt, not a
+      // dropped connection.
+      const research = selectedModel === 'niblit' && /^(?:please )?research\b/i.test(text);
+      const artifactIntent = /\b(?:create|make|generate|write|build|prepare|produce|export)\b/i.test(text)
+        && /\b(?:spreadsheet|workbook|xlsx|csv|document|docx|pdf|presentation|pptx|template|schedule|planner|checklist|worksheet|file)\b/i.test(text);
+      if (artifactIntent) {
+        // Preserve the governed tool trace and one-time approval controls in Chat.
         await runRuntimeChat(text, assistantId, controller.signal, documents);
+      } else if (chatMode === 'inference' && models.length > 0 && !selectedModel.startsWith('niblit-native')) {
+        await runInferenceChat(text, assistantId, controller.signal, documents);
+      } else if (research) {
+        await runRuntimeChat(text, assistantId, controller.signal, documents);
+      } else {
+        await runStreamedChat(text, assistantId, controller.signal, documents);
       }
     } catch (submitError) {
       if ((submitError as Error).name === 'AbortError') {
-        if (researchCancellationRef.current !== assistantId) updateAssistantText(assistantId, '[stopped]', false);
+        if (researchCancellationRef.current !== assistantId) {
+          // Keep whatever tokens already arrived; only an empty turn needs the
+          // placeholder. A partial answer is marked, never discarded.
+          setMessages((current) => current.map((entry) => (
+            entry.id === assistantId
+              ? { ...entry, streaming: false, text: entry.text ? `${entry.text}\n\n[stopped]` : '[stopped]' }
+              : entry
+          )));
+        }
       } else {
         const message = submitError instanceof Error ? submitError.message : String(submitError);
         setError(message);
@@ -445,6 +557,108 @@ export default function ChatPage() {
     0,
   );
 
+  const niblitLabel = (nativeModelProfile?.display_name || 'Niblit — Unified Cognitive Assistant')
+    + (nativeModelProfile?.base_model?.id && nativeModelProfile.base_model.id !== 'UNKNOWN' ? ` · ${nativeModelProfile.base_model.id}` : '')
+    + (nativeModelProfile?.base_model?.gguf_metadata?.model?.architecture ? ` · ${nativeModelProfile.base_model.gguf_metadata.model.architecture}` : '')
+    + (nativeModelProfile?.base_model?.context_limit_tokens ? ` · ${nativeModelProfile.base_model.context_limit_tokens.toLocaleString()} runtime ctx` : '')
+    + (nativeModelProfile?.base_model?.gguf_metadata?.model?.context_length ? ` / ${nativeModelProfile.base_model.gguf_metadata.model.context_length.toLocaleString()} model ctx` : '')
+    + (nativeModelProfile?.artifact_identity_status === 'observed' ? ` · ${nativeModelProfile.runtime_descriptor?.loaded ? 'loaded' : 'registered'}` : '');
+
+  // Group the model menu by the provider that reported it. Availability comes
+  // from GET /api/models/providers; nothing here is hardcoded, and a provider
+  // that is down is shown as unavailable with its reported reason.
+  const modelGroups = (() => {
+    const data = providers?.providers;
+    const entriesOf = (value: ModelProviderEntry | ModelProviderEntry[] | undefined) =>
+      Array.isArray(value) ? value : value ? [value] : [];
+    const composite = Array.isArray(data?.niblit) ? null : (data?.niblit as ModelProviderEntry | undefined);
+    const local = Array.isArray(data?.local_gguf) ? null : (data?.local_gguf as ModelProviderEntry | undefined);
+    const cloud = Array.isArray(data?.cloud) ? null : (data?.cloud as ModelProviderEntry | undefined);
+    const claimed = new Set<string>();
+    const take = (list?: string[]) => (list || []).filter(model => {
+      if (!model || claimed.has(model)) return false;
+      claimed.add(model);
+      return true;
+    });
+    const groups: Array<{ id: string; label: string; available: boolean; reason: string | null; models: string[] }> = [];
+    groups.push({
+      id: 'niblit',
+      label: 'Niblit (Native Local LLM)',
+      available: composite ? composite.available !== false : true,
+      reason: composite?.reason ?? null,
+      models: take(['niblit', 'niblit-native', ...models.filter(model => model.startsWith('niblit'))]),
+    });
+    for (const entry of entriesOf(data?.ollama)) {
+      const id = entry.id || 'ollama';
+      const listed = take(entry.models);
+      if (!listed.length) continue;
+      groups.push({
+        id,
+        label: id === 'ollama_b' ? 'Ollama B' : id === 'ollama_a' ? 'Ollama A' : id,
+        available: entry.available === true,
+        reason: entry.reason ?? null,
+        models: listed,
+      });
+    }
+    const localGgufModels = take([
+      ...models.filter(model => !model.startsWith('niblit') && !model.startsWith('openai/') && !model.includes(':')),
+      'qwen2.5-coder-3b',
+      'qwen2.5-coder-14b',
+      'qwen3-8b',
+      'qwen3-4b',
+      'qwen3-1.7b',
+      'gemma3-4b-it',
+      'llama3.2-1b',
+      'qwen2.5-0.5b',
+    ]);
+    if (localGgufModels.length) {
+      groups.push({
+        id: 'local_gguf',
+        label: 'Local GGUF (Niblit Agentic)',
+        available: local ? local.available !== false : true,
+        reason: local?.reason ?? null,
+        models: localGgufModels,
+      });
+    }
+    const paid = take(models.filter(model => model.startsWith('openai/')));
+    if (paid.length) groups.push({ id: 'paid', label: 'Paid API', available: true, reason: null, models: paid });
+    const rest = take(models.filter(model => !claimed.has(model)));
+    if (rest.length) {
+      groups.push({ id: 'inventory', label: 'Core inference', available: cloud ? cloud.available !== false : true,
+        reason: cloud?.reason ?? null, models: rest });
+    }
+    return groups.filter(group => group.models.length > 0);
+  })();
+  const selectionMissing = Boolean(selectedModel) && !modelGroups.some(group => group.models.includes(selectedModel));
+
+  // Every provider the endpoint reported, including the ones with no
+  // addressable models, so a down provider is visible instead of silently gone.
+  const providerBadges = (() => {
+    const data = providers?.providers;
+    if (!data) return [];
+    const entriesOf = (value: ModelProviderEntry | ModelProviderEntry[] | undefined) =>
+      Array.isArray(value) ? value : value ? [value] : [];
+    const one = (value: ModelProviderEntry | ModelProviderEntry[] | undefined) =>
+      Array.isArray(value) ? null : (value as ModelProviderEntry | undefined);
+    const badges: Array<{ id: string; label: string; available: boolean; reason: string | null }> = [];
+    const composite = one(data.niblit);
+    if (composite) badges.push({ id: 'niblit', label: 'Niblit', available: composite.available !== false, reason: composite.reason ?? null });
+    for (const entry of entriesOf(data.ollama)) {
+      const id = entry.id || 'ollama';
+      badges.push({
+        id,
+        label: id === 'ollama_b' ? 'Ollama B' : id === 'ollama_a' ? 'Ollama A' : id,
+        available: entry.available === true,
+        reason: entry.reason ?? null,
+      });
+    }
+    const local = one(data.local_gguf);
+    if (local) badges.push({ id: 'local_gguf', label: 'Local GGUF', available: local.available === true, reason: local.reason ?? null });
+    const cloud = one(data.cloud);
+    if (cloud) badges.push({ id: 'cloud', label: 'Cloud', available: cloud.available !== false, reason: cloud.reason ?? null });
+    return badges;
+  })();
+
   return (
     <div className="chat-page">
       <header className="chat-header">
@@ -461,13 +675,20 @@ export default function ChatPage() {
           </span>
           {executedModel && (
             <span className="chat-header__mode chat-header__mode--meta">
-              {!executedMeta?.fallback || selectedModel === 'niblit'
+                {!executedMeta?.fallback || selectedModel === 'niblit'
                 ? `Executed ${executedModel}`
                 : `Executed ${executedModel || '?'} (fallback${executedMeta?.fallbackReason ? `: ${executedMeta.fallbackReason}` : ''})`}
+              {executedMeta?.provider ? ` · via ${executedMeta.provider}` : ''}
+              {executedMeta?.chain?.length ? ` · fallback chain ${executedMeta.chain.join(' → ')}` : ''}
+              {executedMeta?.requestId ? ` · receipt ${executedMeta.requestId.slice(0, 8)}` : ''}
             </span>
           )}
         </div>
         <div className="chat-header__controls">
+          <div className="chat-mode-switch" role="group" aria-label="Workspace mode">
+            <button type="button" className={cn('chat-mode-btn', workspaceMode === 'chat' && 'chat-mode-btn--active')} onClick={() => setWorkspaceMode('chat')}>Chat</button>
+            <button type="button" className={cn('chat-mode-btn', workspaceMode === 'coding' && 'chat-mode-btn--active')} onClick={() => setWorkspaceMode('coding')}>Coding</button>
+          </div>
           <select className="chat-header__select" aria-label="Conversation mode" value={chatMode}
             disabled={busy} onChange={event => setChatMode(event.target.value as ChatMode)}>
             <option value="runtime">Niblit assistant</option>
@@ -487,11 +708,37 @@ export default function ChatPage() {
               }}
               aria-label="Inference model"
             >
-              <option value="niblit">{nativeModelProfile?.display_name || 'Niblit — Unified Cognitive Assistant'}{nativeModelProfile?.base_model?.id && nativeModelProfile.base_model.id !== 'UNKNOWN' ? ` · ${nativeModelProfile.base_model.id}` : ''}{nativeModelProfile?.base_model?.gguf_metadata?.model?.architecture ? ` · ${nativeModelProfile.base_model.gguf_metadata.model.architecture}` : ''}{nativeModelProfile?.base_model?.context_limit_tokens ? ` · ${nativeModelProfile.base_model.context_limit_tokens.toLocaleString()} runtime ctx` : ''}{nativeModelProfile?.base_model?.gguf_metadata?.model?.context_length ? ` / ${nativeModelProfile.base_model.gguf_metadata.model.context_length.toLocaleString()} model ctx` : ''}{nativeModelProfile?.artifact_identity_status === 'observed' ? ` · ${nativeModelProfile.runtime_descriptor?.loaded ? 'loaded' : 'registered'}` : ''}</option>
-              {models.map((model) => (
-                <option key={model} value={model}>{model}</option>
+              {selectionMissing && <option value={selectedModel}>{selectedModel}</option>}
+              {modelGroups.map((group) => (
+                <optgroup
+                  key={group.id}
+                  label={`${group.label}${group.available ? '' : ` — unavailable${group.reason ? ` (${group.reason})` : ''}`}`}
+                >
+                  {group.models.map((model) => (
+                    <option key={model} value={model}>
+                      {model === 'niblit'
+                        ? niblitLabel
+                        : model === 'niblit-native'
+                          ? 'niblit-native (First-Party Local Decoder)'
+                          : model}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
+          )}
+          {providerBadges.length > 0 && (
+            <div className="chat-provider-badges" aria-label="Inference provider availability">
+              {providerBadges.map((badge) => (
+                <span
+                  key={badge.id}
+                  className={cn('chat-provider-badge', badge.available ? 'is-available' : 'is-unavailable')}
+                  title={`${badge.label}: ${badge.available ? 'available' : badge.reason || 'unavailable'}`}
+                >
+                  {badge.label}
+                </span>
+              ))}
+            </div>
           )}
           <StatusDot kind={coreKind} label={layerStatus.cognitive} />
           <button type="button" className="chat-tool-btn" disabled={busy || !messages.length}
@@ -502,7 +749,15 @@ export default function ChatPage() {
 
       <div className="runtime-strip" aria-live="polite">
         <span className={cn('runtime-dot', activity.key === 'idle' && 'runtime-dot--idle')} />
-        <span>{busy && chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'Agent running · Core-governed tools…' : busy && selectedModel === 'niblit' ? 'Waiting for governed inference or generating…' : activity.label}</span>
+        <span>{busy && streamPhase
+          ? (streamPhase.phase === 'accepted' ? 'Accepted by Core…'
+            : streamPhase.phase === 'streaming' ? 'Streaming from the model…'
+            : streamPhase.phase === 'stream_unavailable' ? 'Provider cannot stream · buffering the answer…'
+            : streamPhase.phase === 'governed' ? (streamPhase.reason === 'governed_pipeline_does_not_stream' ? 'Governed pipeline · one final answer frame…' : 'Waiting for the model answer…')
+            : streamPhase.phase === 'artifact' ? 'Rendering your document…'
+            : streamPhase.phase === 'cancelled' ? 'Cancelled'
+            : 'Finishing…')
+          : busy && chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'Agent running · Core-governed tools…' : busy && selectedModel === 'niblit' ? 'Waiting for governed inference or generating…' : activity.label}</span>
         {activity.key !== 'idle' && <span className="runtime-strip__pulse" aria-hidden="true" />}
       </div>
       <DeskPetAvatar
@@ -512,6 +767,13 @@ export default function ChatPage() {
         modelName={selectedModel}
       />
 
+      <div className={cn('chat-body', workspaceMode === 'coding' && 'chat-body--with-rail')}>
+      <aside
+        className={cn('chat-rail', workspaceMode !== 'coding' && 'chat-rail--hidden')}
+        aria-hidden={workspaceMode !== 'coding'}
+        aria-label="Agent workspace"
+      >
+        <h2 className="chat-rail__title">Agent workspace</h2>
       <OllamaAgenticWorkspace />
 
       <details className="chat-tool-trace chat-agent-catalog">
@@ -585,7 +847,9 @@ export default function ChatPage() {
         </details>
       )}
 
-      <div className="chat-log" ref={logRef} aria-live="polite">
+      </aside>
+      <div className="chat-main">
+      <div className="chat-log" ref={logRef} aria-live="polite" onScroll={onLogScroll}>
         {messages.length === 0 ? (
           <div className="chat-empty-state">
             <div className="chat-empty-title">Ask Niblit, inspect the system, or run a task…</div>
@@ -626,15 +890,10 @@ export default function ChatPage() {
                 )}
               </header>
               <div className="chat-msg__body">
-                {message.text.split('**').map((part, i) =>
-                  i % 2 === 1 ? (
-                    <strong key={i} className="chat-strong">{part}</strong>
-                  ) : (
-                    <span key={i}>{part}</span>
-                  ),
-                )}
+                <ChatMarkdown text={message.text} />
                 {message.streaming ? <span className="chat-cursor">▍</span> : null}
               </div>
+              {message.artifact && <ArtifactCard artifact={message.artifact} />}
               {message.toolTrace && message.toolTrace.length > 0 && (
                 <details className="chat-tool-trace">
                   <summary>Tool activity · {message.toolTrace.length} call{message.toolTrace.length === 1 ? '' : 's'}</summary>
@@ -660,6 +919,14 @@ export default function ChatPage() {
                             <button type="button" className="chat-tool-trace__deny" onClick={() => void approveToolCall(message.id, trace, 'deny')}>Deny</button>
                           </div>
                         )}
+                        {(trace.status === 'expired' || (trace.status === 'error' && /expired/i.test(trace.error || ''))) && (
+                          <div className="chat-tool-trace__approval">
+                            <span>Approval expired; request a fresh one for <code>{trace.tool}</code>.</span>
+                            <button type="button" onClick={() => useExample(`Please request tool approval again for ${trace.tool}`)}>
+                              Request approval again
+                            </button>
+                          </div>
+                        )}
                         {trace.result !== undefined && (
                           <pre>{safeToolArguments(trace.result)}</pre>
                         )}
@@ -672,6 +939,20 @@ export default function ChatPage() {
           ))
         )}
       </div>
+
+      {!pinned && (
+        <button
+          type="button"
+          className="chat-jump"
+          onClick={() => {
+            setPinned(true);
+            const log = logRef.current;
+            if (log) log.scrollTop = log.scrollHeight;
+          }}
+        >
+          Jump to latest ↓
+        </button>
+      )}
 
       {error ? (
         <div className="chat-error" role="alert">
@@ -741,6 +1022,8 @@ export default function ChatPage() {
             </button>
           </div>
         </div>
+      </div>
+      </div>
       </div>
     </div>
   );

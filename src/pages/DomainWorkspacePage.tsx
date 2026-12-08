@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import WorkspaceIcon from '../components/workspaces/WorkspaceIcon';
+import GuffCouncilPanel from '../components/GuffCouncilPanel';
 import { fetchWorkspaces, type WorkspaceDefinition } from '../services/workspaceApi';
 import { apiUrl } from '../config/api';
 import { cn } from '../lib/utils';
@@ -158,6 +159,10 @@ export default function DomainWorkspacePage() {
           </ul>
         )}
       </section>
+
+      {(workspace.id === 'code' || workspace.id === 'planning' || workspace.id === 'architecture') && (
+        <GuffCouncilPanel />
+      )}
 
       <section className="panel domain-ask">
         <h2>Work in this workspace</h2>

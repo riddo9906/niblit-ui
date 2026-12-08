@@ -37,13 +37,23 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
   const [finished, setFinished] = useState(false);
 
   const run = useCallback(async () => {
+    setFinished(false);
+    setSteps([
+      { id: 'ui', label: 'Interface', state: 'running', detail: 'refreshing desktop shell & runtime binding' },
+      { id: 'core', label: 'Cognitive core', state: 'running', detail: 'probing /api/boot' },
+      { id: 'routers', label: 'Control plane', state: 'running', detail: 'verifying mounted routers' },
+      { id: 'services', label: 'Services', state: 'running', detail: 're-verifying service health & listeners' },
+      { id: 'models', label: 'Model registry', state: 'running', detail: 're-verifying model registry & runtime' },
+      { id: 'reconnect', label: 'Runtime reconnect', state: 'running', detail: 're-establishing live core & telemetry connection' },
+    ]);
+
     const collected: BootStep[] = [];
     const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-    collected.push({ id: 'ui', label: 'Interface', state: 'ok', detail: 'desktop shell mounted' });
+    collected.push({ id: 'ui', label: 'Interface', state: 'ok', detail: 'desktop shell mounted · full refresh triggered' });
 
     try {
-      const response = await fetch(apiUrl('/api/boot'), { signal: AbortSignal.timeout(12000) });
+      const response = await fetch(apiUrl('/api/boot'), { cache: 'no-store', signal: AbortSignal.timeout(25000) });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = (await response.json()) as BootPayload;
       const messages = payload.messages ?? [];
@@ -66,7 +76,7 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
     }
 
     try {
-      const routers = await fetch(apiUrl('/api/control-plane/routers'), { signal: AbortSignal.timeout(8000) }).then(
+      const routers = await fetch(apiUrl('/api/control-plane/routers'), { cache: 'no-store', signal: AbortSignal.timeout(8000) }).then(
         (r) => r.json() as Promise<{ routers: Record<string, string> }>,
       );
       const entries = Object.entries(routers.routers ?? {});
@@ -105,6 +115,25 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
       });
     } catch (exc) {
       collected.push({ id: 'models', label: 'Model registry', state: 'error', detail: exc instanceof Error ? exc.message : String(exc) });
+    }
+
+    try {
+      const healthRes = await fetch(apiUrl('/health'), { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (!healthRes.ok) throw new Error(`HTTP ${healthRes.status}`);
+      window.dispatchEvent(new CustomEvent('niblit:runtime-reconnect', { detail: { source: 'boot-menu' } }));
+      collected.push({
+        id: 'reconnect',
+        label: 'Runtime reconnect',
+        state: 'ok',
+        detail: 're-verified /health & dispatched reconnect signal',
+      });
+    } catch (exc) {
+      collected.push({
+        id: 'reconnect',
+        label: 'Runtime reconnect',
+        state: 'error',
+        detail: exc instanceof Error ? exc.message : String(exc),
+      });
     }
 
     setSteps(collected);
@@ -174,6 +203,9 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
         </ul>
 
         <div className="boot-actions">
+          <button type="button" className="boot-link" onClick={() => void run()}>
+            Re-run checks
+          </button>
           <button type="button" className="boot-link" onClick={() => setViewBoot(true)}>
             View boot log
           </button>

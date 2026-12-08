@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Link, useParams } from 'react-router-dom';
+import { SKILL_MD_FILENAME, skillMirrorParity, skillMirrorParityLabel, skillMirrorRoots } from '../config/skillMirrorParity';
+import { toneFor } from '../config/tone';
 import './consoles.css';
 
 type ConsoleId = 'bountyforge' | 'governed-mcp' | 'doctor' | 'auth-command';
 type PortProbe = { service: string; port: number; reachable: boolean; meaning: string };
 type DoctorCheck = { name: string; code: string; status: 'PASS' | 'WARN' | 'FAIL'; detail: string; remediation?: string | null };
-type DoctorResult = { exit_code: number | null; report: { ok?: boolean; status?: string; summary?: { pass: number; warn: number; fail: number; total: number }; checks?: DoctorCheck[]; inference?: { provider?: string; model?: string; embedModel?: string; baseUrl?: string; ollama?: { modelCount?: number; reachable?: boolean } }; config?: Record<string, unknown> } };
+type DoctorResult = { exit_code: number | null; allow_workflow_mutations?: boolean; report: { ok?: boolean; status?: string; summary?: { pass: number; warn: number; fail: number; total: number }; checks?: DoctorCheck[]; inference?: { provider?: string; model?: string; embedModel?: string; baseUrl?: string; ollama?: { modelCount?: number; reachable?: boolean } }; config?: Record<string, unknown> } };
 type ModelEndpointStatus = { service: string; port: number; reachable: boolean; models: string[]; loaded_models: string[] };
 type LocalModelStatus = {
   ollama_11434: ModelEndpointStatus;
@@ -38,7 +40,7 @@ const labels: Record<ConsoleId, { title: string; subtitle: string; kicker: strin
   'auth-command': { title: 'Auth, Reconnection & Command', subtitle: 'Connection state and Core-governed command entry', kicker: 'OPERATOR CONTROL' },
 };
 
-const serviceOrder = [8801, 8791, 8792, 8794, 8797, 8796, 8799, 5173, 11434, 11435];
+const serviceOrder = [8801, 8791, 8792, 8793, 8794, 8795, 8796, 8797, 8100, 8214, 5173, 8080, 8769, 8879, 5432, 6333, 6432, 7233, 11434, 11435, 22346];
 
 export default function ConsoleWindowPage() {
   const { consoleId: rawId } = useParams();
@@ -111,6 +113,9 @@ export default function ConsoleWindowPage() {
 
   useEffect(() => { void refresh(); }, [refresh]);
 
+  const mutationsLocked = doctor ? doctor.allow_workflow_mutations !== true : true;
+  const observedSkills = doctor?.report.checks?.find((check) => check.name === 'skills')?.detail ?? 'not reported by this run';
+  const parityLabel = skillMirrorParityLabel();
   const core = ports.find((p) => p.port === 8801);
   const cloud = ports.find((p) => p.port === 8791);
   const gateway = ports.find((p) => p.port === 8794);
@@ -134,9 +139,9 @@ export default function ConsoleWindowPage() {
       </div>
 
       <div className="n-console-status-strip">
-        <span><i className={core?.reachable ? 'is-up' : 'is-down'} /> CORE {core?.reachable ? 'LISTENING' : 'UNREACHABLE'}</span>
-        <span><i className={cloud?.reachable ? 'is-up' : 'is-down'} /> CLOUD {cloud?.reachable ? 'LISTENING' : 'UNREACHABLE'}</span>
-        <span><i className={gateway?.reachable ? 'is-up' : 'is-down'} /> MCP {gateway?.reachable ? 'LISTENING' : 'UNREACHABLE'}</span>
+        <span><i className={`tone-${toneFor(core?.reachable ? 'LISTENING' : 'UNREACHABLE')}`} /> CORE {core?.reachable ? 'LISTENING' : 'UNREACHABLE'}</span>
+        <span><i className={`tone-${toneFor(cloud?.reachable ? 'LISTENING' : 'UNREACHABLE')}`} /> CLOUD {cloud?.reachable ? 'LISTENING' : 'UNREACHABLE'}</span>
+        <span><i className={`tone-${toneFor(gateway?.reachable ? 'LISTENING' : 'UNREACHABLE')}`} /> MCP {gateway?.reachable ? 'LISTENING' : 'UNREACHABLE'}</span>
         <span className="n-console-status-time">{checkedAt ? `Checked ${checkedAt}` : 'Not yet checked'}</span>
       </div>
 
@@ -144,7 +149,7 @@ export default function ConsoleWindowPage() {
 
       {id === 'bountyforge' && (
         <section className="n-console-content">
-          <div className="n-console-section-head"><div><span className="n-console-kicker">READ-ONLY DIAGNOSTIC CONTRACT</span><h2>BountyForge doctor</h2></div><span className="n-console-chip">WORKFLOW MUTATIONS = 0</span></div>
+          <div className="n-console-section-head"><div><span className="n-console-kicker">READ-ONLY DIAGNOSTIC CONTRACT</span><h2>BountyForge doctor</h2></div><span className={`n-console-chip tone-${mutationsLocked ? 'good' : 'warn'}`}>{mutationsLocked ? 'BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS=0 · READ ONLY' : 'BOUNTYFORGE_ALLOW_WORKFLOW_MUTATIONS NOT DECLARED AS 0'}</span></div>
           {doctor?.report.summary && <div className="n-console-metrics">
             <Metric label="Passed" value={doctor.report.summary.pass} tone="good" />
             <Metric label="Warnings" value={doctor.report.summary.warn} tone="warn" />
@@ -158,6 +163,7 @@ export default function ConsoleWindowPage() {
             <Info label="Embedding model" value={doctor.report.inference.embedModel ?? 'not reported'} />
             <Info label="Local model endpoint" value={doctor.report.inference.baseUrl ?? 'not reported'} />
           </div>}
+          <div className="n-console-callout"><strong>Skill-mirror parity · {parityLabel}</strong><p>DECLARED (source configuration, {skillMirrorParity.source}): {parityLabel}. OBSERVED (this run): {observedSkills}. Counts cover only {SKILL_MD_FILENAME} under the four live mirrors, the same roots and file rule the measure_skill_mirror_parity command measures. The declaration is source configuration, not proof of a live registry.</p><code>{skillMirrorRoots.map((entry) => entry.root).join(' · ')}</code></div>
           <div className="n-console-callout"><strong>Cloud structural diagnostics</strong><p>Cloud owns the GGUF body-floor validator, capability manifest, doctor-probe summarizer and derivative-key classifier. The helper source is present; this console has not run a live GGUF file-structure audit or hash verification.</p><code>24 + tensor_count × 24 + metadata_field_count × 13</code></div>
           <p className="n-console-muted">External bounty-source probes are disabled. BountyForge reported local model and ledger checks; its ledger database was not opened or modified.</p>
         </section>
@@ -193,9 +199,9 @@ export default function ConsoleWindowPage() {
           <p className="n-console-muted">These probes confirm whether a loopback TCP listener accepts a connection. They do not claim application health, authenticated readiness or model inference.</p>
           <div className="n-console-service-list">
             {orderedPorts.map((item) => <div className="n-console-service-row" key={item.port}>
-              <span className={item.reachable ? 'n-console-led is-up' : 'n-console-led is-down'} />
+              <span className={`n-console-led tone-${toneFor(item.reachable ? 'LISTENING' : 'OFFLINE')}`} />
               <strong>{item.service}</strong><code>127.0.0.1:{item.port}</code>
-              <span className={item.reachable ? 'n-console-state is-up' : 'n-console-state is-down'}>{item.reachable ? 'LISTENING' : 'OFFLINE'}</span>
+              <span className={`n-console-state tone-${toneFor(item.reachable ? 'LISTENING' : 'OFFLINE')}`}>{item.reachable ? 'LISTENING' : 'OFFLINE'}</span>
             </div>)}
           </div>
           {doctor?.report.summary && <><div className="n-console-section-head n-console-subhead"><div><span className="n-console-kicker">BOUNTYFORGE SUBSYSTEM</span><h2>Doctor report</h2></div></div><DoctorChecks checks={doctor.report.checks ?? []} /></>}
@@ -266,7 +272,7 @@ export default function ConsoleWindowPage() {
 }
 
 function Metric({ label, value, tone }: { label: string; value: string | number; tone?: string }) {
-  return <div className={`n-console-metric ${tone ? `tone-${tone}` : ''}`}><span>{label}</span><strong>{value}</strong></div>;
+  return <div className={`n-console-metric ${tone ? `tone-${toneFor(tone)}` : ''}`}><span>{label}</span><strong>{value}</strong></div>;
 }
 
 function Info({ label, value }: { label: string; value: string }) {
@@ -276,7 +282,7 @@ function Info({ label, value }: { label: string; value: string }) {
 function DoctorChecks({ checks }: { checks: DoctorCheck[] }) {
   if (!checks.length) return <div className="n-console-empty">No doctor report loaded yet.</div>;
   return <div className="n-console-checks">{checks.map((check) => <article className="n-console-check" key={check.code + check.name}>
-    <span className={`n-console-check-status status-${check.status.toLowerCase()}`}>{check.status}</span>
+    <span className={`n-console-check-status tone-${toneFor(check.status)}`}>{check.status}</span>
     <div><strong>{check.name}</strong><p>{check.detail}</p>{check.remediation && <small>{check.remediation}</small>}</div>
   </article>)}</div>;
 }

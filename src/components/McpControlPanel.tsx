@@ -7,6 +7,7 @@ import {
   type McpTaskApproval,
   type McpDesktopApproval,
   type McpAuditEvent,
+  type McpAgentTask,
   type WorkspaceSelectionSettings,
 } from '../services/mcpControlApi';
 
@@ -41,6 +42,7 @@ export default function McpControlPanel() {
   const [settingsDigest, setSettingsDigest] = useState('');
   const [selectedWorkspace, setSelectedWorkspace] = useState('code');
   const [selectedRole, setSelectedRole] = useState('niblit.engineering_operator');
+  const [auditFilter, setAuditFilter] = useState<'all' | 'allowed' | 'denied'>('all');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -88,6 +90,10 @@ export default function McpControlPanel() {
     () => settings?.allowed_command_profiles_by_role[selectedRole] ?? [],
     [settings, selectedRole],
   );
+  const filteredAuditEvents = useMemo(
+    () => filterMcpAuditEvents(auditEvents, auditFilter),
+    [auditEvents, auditFilter],
+  );
 
   const patchSettings = (update: (current: WorkspaceSelectionSettings) => WorkspaceSelectionSettings) => {
     setSettings((current) => current ? update(current) : current);
@@ -134,8 +140,12 @@ export default function McpControlPanel() {
       : `Reject this proposal by cancelling the entire task ${item.task_id}? This cannot be undone.`;
     if (!window.confirm(prompt)) return;
     try {
-      await mcpControlApi.taskControl(item.task_id, action, action === 'approve' ? item.step_index : undefined, true);
-      setMessage(action === 'approve' ? 'Step approval receipt consumed; execution has not started.' : 'Task cancelled.');
+      const result = await mcpControlApi.taskControl(item.task_id, action, action === 'approve' ? item.step_index : undefined);
+      if (result.state === 'AWAITING_SIGNED_OPERATOR_APPROVAL') {
+        setMessage(`Signed approval challenge ${result.challenge_id ?? 'created'} sent to the enrolled Android authenticator. The step is not approved until its signed response is accepted.`);
+      } else {
+        setMessage(action === 'approve' ? 'Step approval completed; execution has not started.' : 'Task cancelled.');
+      }
       await refresh();
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
@@ -157,9 +167,12 @@ export default function McpControlPanel() {
     const detail = `${labels[action]}? Task ${task.id}; ${task.steps.length} step(s)${stepIndex === undefined ? '' : `; step ${stepIndex}`}. Core records a one-time digest-bound approval where required.`;
     if (!window.confirm(detail)) return;
     try {
-      const result = await mcpControlApi.taskControl(task.id, action, stepIndex, true);
-      const record = result as Record<string, unknown>;
-      setMessage(`${action} request: ${String(record.state ?? record.error ?? 'Core response received')}`);
+      const result = await mcpControlApi.taskControl(task.id, action, stepIndex);
+      if (result.state === 'AWAITING_SIGNED_OPERATOR_APPROVAL') {
+        setMessage(`Signed operator challenge ${result.challenge_id ?? 'created'} sent to the enrolled Android authenticator. ${action} has not been applied yet.`);
+      } else {
+        setMessage(`${action} completed: ${String(result.state ?? result.error ?? 'Core response received')}`);
+      }
       await refresh();
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
@@ -209,6 +222,26 @@ export default function McpControlPanel() {
           <p className="ops-cap__contract">Streamable HTTP · {status?.gateway_url ?? 'http://127.0.0.1:8794/mcp'}</p>
           <p className="ops-hint">Local clients may use stdio. The MCP client owns connect/disconnect; Core reports gateway health and configured surfaces, not a fabricated session list.</p>
           <p className="ops-hint">No reconnect, service restart, OAuth scope change or live MCP reload was requested or performed.</p>
+          {status?.endpoint_posture && (
+            <>
+              <p className="ops-hint">
+                Declared endpoints: {status.endpoint_posture.counts.loopback ?? 0} loopback · {status.endpoint_posture.counts.tunnel ?? 0} tunnel · {status.endpoint_posture.counts.remote ?? 0} remote
+                {' · '}loopback gateway {status.endpoint_posture.gateway_probe.reachable ? 'reachable' : 'not reachable'}
+              </p>
+              <ul className="insp-list">
+                {status.endpoint_posture.declared.map((endpoint) => (
+                  <li key={`${endpoint.source}:${endpoint.server_id}`}>
+                    <span className={`insp-dot insp-dot--${endpoint.kind === 'loopback' ? 'ok' : endpoint.kind === 'invalid' ? 'bad' : 'warn'}`} />
+                    <code>{endpoint.server_id}</code>
+                    <span className="insp-list__detail">{endpoint.kind} · {endpoint.host ?? 'no host'}{endpoint.path}</span>
+                  </li>
+                ))}
+              </ul>
+              {status.endpoint_posture.mismatch_flags.length > 0 && (
+                <p className="ops-hint">Endpoint warnings: {status.endpoint_posture.mismatch_flags.join(', ')}</p>
+              )}
+            </>
+          )}
         </article>
         <article className="ops-cap">
           <header className="ops-cap__head"><span className="ops-cap__name">Core approval binding</span><span className={`ops-status ops-status--${approvalBindingReady ? 'implemented' : 'missing'}`}>{approvalBindingReady ? 'Digest bound' : 'Not verified'}</span></header>
@@ -414,12 +447,35 @@ export default function McpControlPanel() {
       </article>)}
 
       <h3>Refusal and execution audit</h3>
-      {auditEvents.length === 0 && <p className="ops-hint">No external MCP audit events are currently recorded or observable.</p>}
-      {auditEvents.slice(0, 40).map((event, index) => <article className="ops-cap" key={`${event.request_id}:${index}`}>
+      <div className="ops-row__actions" role="group" aria-label="Filter MCP audit events">
+        {(['all', 'allowed', 'denied'] as const).map((filterKey) => (
+          <button
+            key={filterKey}
+            type="button"
+            className={`ops-btn ops-btn--tiny ${auditFilter === filterKey ? 'ops-tab--active' : ''}`}
+            onClick={() => setAuditFilter(filterKey)}
+          >
+            {filterKey === 'all' ? `All (${auditEvents.length})` : filterKey === 'allowed' ? 'Allowed / authorized' : 'Denied / other'}
+          </button>
+        ))}
+      </div>
+      {filteredAuditEvents.length === 0 && <p className="ops-hint">No matching external MCP audit events are currently recorded or observable.</p>}
+      {filteredAuditEvents.slice(0, 40).map((event, index) => <article className="ops-cap" key={`${event.request_id}:${index}`}>
         <header className="ops-cap__head"><span className="ops-cap__name">{event.tool_name || event.capability_id || 'MCP call'}</span><span className={`ops-status ops-status--${event.authorization_outcome === 'allowed' || event.authorization_outcome === 'authorized' ? 'implemented' : 'missing'}`}>{event.authorization_outcome} / {event.execution_outcome}</span></header>
         <p className="ops-cap__contract">{event.at} · {event.principal_id} · {event.role} · {event.workspace_id}</p>
         <p className="ops-hint">Reason: {event.reason_code || '—'} · Trace: {event.trace_id || 'not recorded'} · Request: {event.request_id}</p>
       </article>)}
     </section>
   );
+}
+
+export function filterMcpAuditEvents(
+  events: McpAuditEvent[],
+  filter: 'all' | 'allowed' | 'denied',
+): McpAuditEvent[] {
+  if (filter === 'all') return events;
+  return events.filter((event) => {
+    const permitted = event.authorization_outcome === 'allowed' || event.authorization_outcome === 'authorized';
+    return filter === 'allowed' ? permitted : !permitted;
+  });
 }

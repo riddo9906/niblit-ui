@@ -107,6 +107,26 @@ export function startApiRuntimeConnector(options: ConnectorOptions): () => void 
   if (options.liveUpdates === false) window.clearInterval(pollId);
   void pollStatus();
 
+  const onReconnect = () => {
+    void (async () => {
+      const healthyNow = await fetchHealth();
+      if (healthyNow && !disposed) {
+        options.pushEvent(
+          createRuntimeEvent({
+            type: 'runtime.connected',
+            source: 'system',
+            payload: { transport: 'http+ws', reason: 'boot-menu-reconnect' },
+          }),
+        );
+      }
+      if (!disposed) {
+        void pollStatus();
+      }
+    })();
+  };
+  window.addEventListener('niblit:runtime-reconnect', onReconnect);
+  cleanups.push(() => window.removeEventListener('niblit:runtime-reconnect', onReconnect));
+
   const closeSocket = options.liveUpdates === false ? () => undefined : openRuntimeWebSocket(
     (frame) => {
       const events = Array.isArray(frame.events) ? frame.events : [];

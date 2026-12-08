@@ -1,19 +1,30 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 
-export interface DesktopBinding { core_url: string; cloud_url: string; core_pid: number; instance: string; release: string }
+export interface DesktopBinding { core_url: string; cloud_url?: string; core_pid: number; instance: string; release: string }
 let binding: DesktopBinding | undefined;
 export function desktopBinding() { return binding; }
-function localOrigin(value: string): string {
+/** Origin-only, credential-free address. Loopback `http` is always accepted; a
+ * remote `https` transport is accepted only for the operator-approved Android
+ * bridge, so the mirrored phone UI never falls back to its own loopback. */
+function runtimeOrigin(value: string, allowRemoteTransport: boolean): string {
   const u = new URL(value);
-  if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)
-      || u.username || u.password || u.search || u.hash || u.pathname !== '/') throw Error('Invalid local runtime binding');
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+  if (u.username || u.password || u.search || u.hash || u.pathname !== '/'
+      || !(u.protocol === 'https:' || (u.protocol === 'http:' && loopback))
+      || (!loopback && !allowRemoteTransport)) {
+    throw Error('Invalid runtime binding');
+  }
   return u.origin;
 }
-export function installDesktopBinding(value: DesktopBinding) {
+export function installDesktopBinding(value: DesktopBinding, allowRemoteTransport = false) {
   if (!Number.isInteger(value.core_pid) || value.core_pid <= 0 || !/^[a-f0-9]{32}$/.test(value.instance) || !value.release) {
     throw Error('Missing owning Core identity');
   }
-  binding = Object.freeze({ ...value, core_url: localOrigin(value.core_url), cloud_url: localOrigin(value.cloud_url) });
+  binding = Object.freeze({
+    ...value,
+    core_url: runtimeOrigin(value.core_url, allowRemoteTransport),
+    cloud_url: value.cloud_url ? runtimeOrigin(value.cloud_url, allowRemoteTransport) : undefined,
+  });
   const expected = binding;
   const rawFetch = window.fetch.bind(window);
   let verifiedAt = 0;
@@ -48,6 +59,28 @@ export function installDesktopBinding(value: DesktopBinding) {
     }
   };
 }
+/** The Android Authenticator's mirror WebView exposes only this read-only bridge:
+ * it returns the already-verified binding JSON, never a token or key material.
+ * `desktopBindingJson` is absent on every other host, so nothing changes there. */
+type AndroidBindingBridge = { desktopBindingJson?: () => string };
+
 export async function initializeDesktopBinding() {
-  if (isTauri()) installDesktopBinding(JSON.parse(await invoke<string>('desktop_binding')));
+  if (isTauri()) {
+    installDesktopBinding(JSON.parse(await invoke<string>('desktop_binding')));
+    return;
+  }
+  const bridge = (window as Window & { NiblitAndroid?: AndroidBindingBridge }).NiblitAndroid;
+  const raw = bridge?.desktopBindingJson?.() ?? '';
+  // No bridge (a normal browser) or no reachable desktop: leave the honest
+  // unbound state so callers report Core unavailable instead of guessing.
+  if (!raw) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw Error('The Android desktop binding was not valid JSON. Launch Niblit from its installed shortcut.');
+  }
+  // The bridge already rebased the desktop's own loopback URLs onto the
+  // operator-configured transport this device can actually reach.
+  installDesktopBinding(parsed as DesktopBinding, true);
 }

@@ -6,6 +6,7 @@ import { EmptyState, SectionHeader } from '../components/ui/States';
 import { StatusDot, statusKind } from '../components/ui/StatusDot';
 import { cn } from '../lib/utils';
 import McpControlPanel from '../components/McpControlPanel';
+import NativeLlmPanel from '../components/NativeLlmPanel';
 
 /**
  * Control plane workspace.
@@ -166,6 +167,7 @@ export default function ControlPlanePage() {
               ))}
             </div>
           )}
+          <NativeLlmPanel />
         </section>
       )}
 
@@ -302,8 +304,12 @@ export default function ControlPlanePage() {
               <div className="ops-doctor-summary" role="status">
                 <strong>Status: {doctor.data.status}</strong>
                 <span>Failures: {doctor.data.failures.length}</span>
+                <span>Warnings: {doctor.data.warnings?.length ?? 0}</span>
                 <span>Observed: <time dateTime={doctor.data.observed_at}>{doctor.data.observed_at}</time></span>
               </div>
+              {(doctor.data.warnings?.length ?? 0) > 0 && (
+                <pre className="ops-doctor-failures" role="status">Runtime/container warnings:\n{doctor.data.warnings?.join('\n')}</pre>
+              )}
               <div className="ops-doctor-order">
                 <strong>Dependency order</strong>
                 <ol>
@@ -349,6 +355,26 @@ export default function ControlPlanePage() {
                   ))}
                 </div>
               </section>
+              <section className="ops-doctor-section">
+                <h3>Docker containers · {doctor.data.container_status ?? 'not reported'}</h3>
+                <div className="ops-table ops-doctor-table">
+                  <div className="ops-row ops-row--head">
+                    <span>Container</span><span>Role</span><span>State</span><span>Health</span><span>Status</span>
+                  </div>
+                  {(doctor.data.containers ?? []).map((container) => (
+                    <div className="ops-row" key={container.name}>
+                      <span data-label="Container">{container.name}</span>
+                      <span data-label="Role">{container.role}</span>
+                      <span data-label="State">{container.state}</span>
+                      <span data-label="Health">{container.health}</span>
+                      <span data-label="Status">{container.status}</span>
+                    </div>
+                  ))}
+                  {(doctor.data.containers ?? []).length === 0 && (
+                    <div className="ops-row"><span>Docker container state unavailable</span></div>
+                  )}
+                </div>
+              </section>
             </div>
           )}
         </section>
@@ -361,6 +387,16 @@ export default function ControlPlanePage() {
             </button>
           </SectionHeader>
           {tasks.error && <EmptyState kind="unavailable" title="Core task ledger unreachable" hint={tasks.error} />}
+          {tasks.data && tasks.data.tasks.length > 0 && (
+            <div className="ops-counts">
+              {Object.entries(summarizeDurableTaskStates(tasks.data.tasks)).map(([stateKey, count]) => (
+                <div key={stateKey} className={cn('ops-count', `ops-count--${stateKey.toLowerCase()}`)}>
+                  <span className="ops-count__value">{count}</span>
+                  <span className="ops-count__label">{stateKey}</span>
+                </div>
+              ))}
+            </div>
+          )}
           {tasks.data?.tasks.map((task: AgentTaskRecord) => (
             <article className="ops-cap" key={task.id}>
               <header className="ops-cap__head">
@@ -387,6 +423,13 @@ export default function ControlPlanePage() {
       {tab === 'mcp' && <McpControlPanel />}
     </div>
   );
+}
+
+export function summarizeDurableTaskStates(tasks: AgentTaskRecord[]): Record<string, number> {
+  return tasks.reduce<Record<string, number>>((acc, item) => {
+    acc[item.state] = (acc[item.state] ?? 0) + 1;
+    return acc;
+  }, {});
 }
 
 function summarise(value: unknown): string {

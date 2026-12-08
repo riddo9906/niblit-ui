@@ -6,6 +6,8 @@
   "webviews": ["main", "niblit-console-bountyforge", "niblit-console-governed-mcp", "niblit-console-doctor", "niblit-console-auth-command"],
   "permissions": [
     "core:default",
-    "shell:allow-open"
+    "shell:allow-open",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-is-always-on-top"
   ]
 }

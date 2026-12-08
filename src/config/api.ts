@@ -1,13 +1,12 @@
+import { readPreferences } from '../lib/preferences';
 import { desktopBinding } from '../runtimeBinding';
+
 const trimSlash = (value: string) => value.replace(/\/+$/, '');
 
-export const API_BASE_URL = trimSlash(
-  desktopBinding()?.core_url || readPreferences().coreUrl,
-);
+/** Hosts whose loopback really is this machine. Any other host is a remote client. */
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '[::1]', '::1', 'tauri.localhost'];
 
-/** CLOUD_BASE_URL is always a SERVER ROOT (no /v1 suffix). An OpenAI-style
- * base ending in "/v1" previously produced GET /v1/v1/models -> 404; strip
- * trailing /v1 segments so every cloudUrl() composes exactly one /v1. */
+/** CLOUD_BASE_URL is always a SERVER ROOT (no /v1 suffix). */
 const normalizeCloudRoot = (value: string) => {
   let root = trimSlash(value);
   while (/\/v1$/i.test(root)) {
@@ -16,19 +15,67 @@ const normalizeCloudRoot = (value: string) => {
   return root;
 };
 
-export const CLOUD_BASE_URL = normalizeCloudRoot(
-  desktopBinding()?.cloud_url || import.meta.env.VITE_NIBLIT_CLOUD_URL || 'http://127.0.0.1:8000',
-);
+/**
+ * A page served over HTTPS from a non-loopback host is the Android mirror or a
+ * tailnet browser. It reached this frontend through a proxy that forwards the
+ * Core and Cloud paths, and its own loopback is the *phone* — an absolute
+ * http://127.0.0.1 address can never reach the desktop. Resolve against the
+ * page origin instead of guessing.
+ */
+export function proxyOrigin(): string {
+  if (typeof window === 'undefined' || !window.location) return '';
+  const { protocol, hostname, origin } = window.location;
+  if (protocol !== 'https:' || !hostname || LOOPBACK_HOSTS.includes(hostname)) return '';
+  return origin;
+}
 
+/**
+ * An operator may point a remote client at a dedicated https Core/Cloud. Only
+ * that explicit remote origin may replace the proxy; a loopback default may
+ * not, because on a remote client it addresses the client itself.
+ */
+function configuredRemote(value: string | undefined): string {
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:') return '';
+    if (LOOPBACK_HOSTS.includes(url.hostname)) return '';
+    if (url.username || url.password || url.search || url.hash) return '';
+    if (url.pathname !== '/' && url.pathname !== '') return '';
+    return url.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getApiBaseUrl(): string {
+  const bound = desktopBinding();
+  if (bound?.core_url) return trimSlash(bound.core_url);
+  const preferred = readPreferences().coreUrl;
+  return trimSlash(configuredRemote(preferred) || proxyOrigin() || preferred || 'http://127.0.0.1:8801');
+}
+
+export function getCloudBaseUrl(): string {
+  const bound = desktopBinding();
+  // A binding without a cloud origin (the Android mirror, unless the operator
+  // configured one) reports Cloud as unconfigured instead of dialling loopback.
+  if (bound) return bound.cloud_url ? normalizeCloudRoot(bound.cloud_url) : '';
+  const proxy = proxyOrigin();
+  if (proxy) return normalizeCloudRoot(proxy);
+  return normalizeCloudRoot(import.meta.env.VITE_NIBLIT_CLOUD_URL || 'http://127.0.0.1:8791');
+}
+
+export const API_BASE_URL = getApiBaseUrl();
+export const CLOUD_BASE_URL = getCloudBaseUrl();
+export const CLOUD_BASE_URL_CONFIGURED = Boolean(CLOUD_BASE_URL);
 export const USE_DEMO_CONNECTOR = import.meta.env.VITE_NIBLIT_USE_DEMO === '1';
 
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  return `${API_BASE_URL}${normalized}`;
+  return `${getApiBaseUrl()}${normalized}`;
 }
 
 export function cloudUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  return `${CLOUD_BASE_URL}${normalized}`;
+  return `${getCloudBaseUrl()}${normalized}`;
 }
-import { readPreferences } from '../lib/preferences';

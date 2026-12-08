@@ -15,10 +15,17 @@ import { StatusDot } from '../components/ui/StatusDot';
 
 type Tab = 'servers' | 'tools' | 'skills' | 'permissions' | 'activity';
 
+const TABS: Tab[] = ['servers', 'tools', 'skills', 'permissions', 'activity'];
 const WORKSPACES = ['chat', 'command', 'code', 'architecture', 'research', 'planning', 'market'];
 
+/** Deep links such as /capabilities?tab=skills open that section directly. */
+function initialTab(): Tab {
+  const requested = new URLSearchParams(window.location.search).get('tab');
+  return TABS.includes(requested as Tab) ? (requested as Tab) : 'servers';
+}
+
 export default function CapabilitiesPage() {
-  const [tab, setTab] = useState<Tab>('servers');
+  const [tab, setTab] = useState<Tab>(initialTab);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [workspace, setWorkspace] = useState('chat');
   const [skill, setSkill] = useState<SkillRecord | null>(null);
@@ -214,7 +221,7 @@ export default function CapabilitiesPage() {
       {data && tab === 'skills' && (
         <section className="panel">
           <SectionHeader title="Installed skills" meta="instructions are guidance, never permission" />
-          <table className="catalogue-table">
+          <table className="catalogue-table catalogue-table--skills">
             <thead>
               <tr>
                 <th>Skill</th>

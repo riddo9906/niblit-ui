@@ -297,6 +297,56 @@ export interface GovernancePolicy {
   updated_at: number;
 }
 
+/** Core-proxied governed control surface. The browser never holds the Cloud
+ * service token; Core forwards it server-side. */
+export interface GovernedMode {
+  mode: 'paper' | 'demo' | 'live';
+  persisted?: boolean;
+  backend_default: string;
+  dispatched: boolean;
+  excluded_position_id: string;
+  capabilities?: Record<string, { available: boolean; blocker?: string | null; issues?: string[] }>;
+  proxied_by?: string;
+}
+
+export interface GovernedApproval {
+  approval_id: string;
+  environment: string;
+  expires_at: string;
+  single_use: boolean;
+  binding_digest: string;
+  dispatched: boolean;
+  excluded_position_id: string;
+}
+
+export interface GovernedDispatch {
+  dispatched: boolean;
+  backend_default: string;
+  excluded_position_id: string;
+  broker_result?: Record<string, unknown>;
+  receipt?: Record<string, unknown>;
+}
+
+export const governedApi = {
+  mode: () => request<GovernedMode>('/api/trading/governed/mode'),
+  readiness: () => request<Record<string, unknown>>('/api/trading/governed/readiness'),
+  setMode: (mode: GovernedMode['mode'], confirmLive = false) =>
+    request<GovernedMode>('/api/trading/governed/mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode, confirm_live: confirmLive }),
+    }),
+  approval: (orderRequest: Record<string, unknown>) =>
+    request<GovernedApproval>('/api/trading/governed/approval', {
+      method: 'POST',
+      body: JSON.stringify({ environment: 'demo', order_request: orderRequest }),
+    }),
+  dispatch: (approvalId: string, orderRequest: Record<string, unknown>) =>
+    request<GovernedDispatch>('/api/trading/governed/dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ environment: 'demo', approval_id: approvalId, order_request: orderRequest }),
+    }),
+};
+
 export const marketApi = {
   overview: () => request<MarketOverview>('/market/overview'),
   backtest: (body: { symbol: string; source: string; timeframe?: string; bar_count?: number; split?: string }) =>

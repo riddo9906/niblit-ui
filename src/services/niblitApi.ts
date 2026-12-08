@@ -16,10 +16,37 @@ export interface ChatResponse {
     executed_model?: string | null;
     fallback?: boolean;
     generation_receipt?: Record<string, unknown> | null;
+    // Routing transparency: present only when the backend actually supplies it.
+    resolved_provider?: string | null;
+    fallback_chain?: string[] | null;
+    receipt_id?: string | null;
+    requested_model?: string | null;
+    resolved_model?: string | null;
+    fallback_reason?: string | null;
   };
   memory_retrieval?: { enabled?: boolean; issues?: string[]; citations?: string[]; reason?: string };
   error?: string;
+  request_id?: string;
+  tool_trace?: Array<{
+    tool_call_id: string;
+    tool: string;
+    arguments?: Record<string, unknown>;
+    status: string;
+    duration_ms?: number;
+    error?: string;
+    note?: string;
+    approval_id?: string;
+    result?: unknown;
+  }>;
   document_sources?: Array<{ name: string; pages_selected: number[] }>;
+  artifact?: {
+    artifact_id: string;
+    filename: string;
+    size: number;
+    sha256: string;
+    expires_at: number;
+    download_path: string;
+  };
   usage?: { input_tokens?: number; output_tokens?: number };
   estimated_cost_usd?: number | null;
 }
@@ -165,11 +192,11 @@ export async function researchReceipt(jobId: string, cancel = false): Promise<Re
   return payload as ResearchReceipt;
 }
 
-export async function sendChat(text: string, signal?: AbortSignal, model?: string, attachmentIds: string[] = [], requestId?: string): Promise<ChatResponse> {
+export async function sendChat(text: string, signal?: AbortSignal, model?: string, attachmentIds: string[] = [], requestId?: string, workspaceId?: string): Promise<ChatResponse> {
   const response = await fetch(apiUrl('/chat'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(model === 'niblit' && requestId ? { 'X-Niblit-Research-Session': researchSession() } : {}) },
-    body: JSON.stringify({ text, ...(requestId ? { request_id: requestId } : {}), ...(model ? { model, use_model: true } : {}), ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}) }),
+    headers: { 'Content-Type': 'application/json', ...(model === 'niblit' && requestId && /^(?:please )?research\b/i.test(text) ? { 'X-Niblit-Research-Session': researchSession() } : {}) },
+    body: JSON.stringify({ text, ...(requestId ? { request_id: requestId } : {}), ...(model ? { model, use_model: true } : {}), ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}), ...(workspaceId ? { workspace_id: workspaceId } : {}) }),
     signal,
   });
   const payload = (await response.json()) as ChatResponse & { error?: string };
@@ -177,7 +204,8 @@ export async function sendChat(text: string, signal?: AbortSignal, model?: strin
     return { reply: '', error: responseText(payload.error) || `HTTP ${response.status}` };
   }
   return { reply: responseText(payload.reply), model:payload.model, assistant:payload.assistant, niblit_model:payload.niblit_model, memory_retrieval:payload.memory_retrieval, document_sources: payload.document_sources,
-    usage: payload.usage, estimated_cost_usd: payload.estimated_cost_usd };
+    artifact: payload.artifact, usage: payload.usage, estimated_cost_usd: payload.estimated_cost_usd,
+    request_id: payload.request_id, tool_trace: payload.tool_trace };
 }
 
 /** Stream tokens from cloud-server ``POST /v1/chat/completions`` (SSE). */
@@ -280,6 +308,149 @@ export async function streamInferenceChat(
   if (!receivedContent) throw new Error('The inference connection closed without returning any text.');
 }
 
+/** One provider inventory from Core; availability is whatever the probe saw. */
+export interface ModelProviderEntry {
+  id?: string;
+  available: boolean;
+  reason?: string | null;
+  models?: string[];
+  port?: number;
+  kind?: string;
+  note?: string;
+}
+
+export interface ModelProviders {
+  schema?: string;
+  providers: Record<string, ModelProviderEntry | ModelProviderEntry[]>;
+  precedence?: string[];
+}
+
+export async function fetchModelProviders(): Promise<ModelProviders | null> {
+  try {
+    const response = await fetch(apiUrl('/api/models/providers'));
+    if (!response.ok) return null;
+    const payload = (await response.json()) as ModelProviders;
+    return payload && typeof payload.providers === 'object' ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface ChatStreamDone {
+  streaming: boolean;
+  frames?: number;
+  model?: string | null;
+  niblitModel?: ChatResponse['niblit_model'] | null;
+  cancelled?: boolean;
+  error?: boolean;
+  elapsedMs?: number | null;
+}
+
+export interface ChatStreamHandlers {
+  onStatus?: (phase: string, detail: Record<string, unknown>) => void;
+  onToken?: (delta: string, final: boolean) => void;
+  onArtifact?: (artifact: NonNullable<ChatResponse['artifact']>) => void;
+  onDone?: (done: ChatStreamDone) => void;
+}
+
+/**
+ * Consume Core's `POST /chat/stream` SSE turn.
+ *
+ * `onToken` fires once per upstream delta for a provider that really streams,
+ * and exactly once (with `final: true`) for a path that cannot stream. Nothing
+ * here splits a finished answer into fake deltas.
+ */
+export async function sendChatStream(
+  text: string,
+  options: { model?: string; attachmentIds?: string[]; requestId?: string; useModel?: boolean; workspaceId?: string },
+  handlers: ChatStreamHandlers,
+  signal?: AbortSignal,
+): Promise<ChatStreamDone> {
+  const response = await fetch(apiUrl('/chat/stream'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text,
+      ...(options.model ? { model: options.model } : {}),
+      use_model: options.useModel ?? true,
+      ...(options.requestId ? { request_id: options.requestId } : {}),
+      ...(options.attachmentIds?.length ? { attachment_ids: options.attachmentIds } : {}),
+      ...(options.workspaceId ? { workspace_id: options.workspaceId } : {}),
+    }),
+    signal,
+  });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const payload = (await response.json()) as { error?: unknown };
+      detail = responseText(payload.error) || detail;
+    } catch {
+      /* keep the status line */
+    }
+    throw new Error(detail);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Chat stream unavailable (no response body)');
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result: ChatStreamDone | null = null;
+
+  const handle = (raw: string) => {
+    const line = raw.trim();
+    if (!line.startsWith('data:')) return false;
+    const body = line.slice(5).trim();
+    if (!body) return false;
+    if (body === '[DONE]') return true;
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(body) as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+    const type = String(frame.type ?? '');
+    if (type === 'status') {
+      handlers.onStatus?.(String(frame.phase ?? 'status'), frame);
+    } else if (type === 'token') {
+      handlers.onToken?.(String(frame.delta ?? ''), frame.final === true);
+    } else if (type === 'artifact') {
+      const artifact = frame.artifact as ChatResponse['artifact'] | undefined;
+      if (artifact) handlers.onArtifact?.(artifact);
+    } else if (type === 'error') {
+      throw new Error(responseText(frame.message) || responseText(frame.code) || 'The chat stream reported an error.');
+    } else if (type === 'done') {
+      result = {
+        streaming: frame.streaming === true,
+        frames: typeof frame.frames === 'number' ? frame.frames : undefined,
+        model: (frame.model as string | null) ?? null,
+        niblitModel: (frame.niblit_model as ChatResponse['niblit_model']) ?? null,
+        cancelled: frame.cancelled === true,
+        error: frame.error === true,
+        elapsedMs: typeof frame.elapsed_ms === 'number' ? frame.elapsed_ms : null,
+      };
+      handlers.onDone?.(result);
+    }
+    return false;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = done ? '' : lines.pop() ?? '';
+    for (const line of lines) {
+      if (handle(line) && !result) {
+        // [DONE] with no done frame: report what actually arrived.
+        result = { streaming: false };
+        handlers.onDone?.(result);
+      }
+    }
+    if (done) break;
+  }
+  if (!result) throw new Error('The chat stream closed without a done frame.');
+  return result;
+}
+
 export async function fetchInferenceModels(): Promise<ModelInfo[]> {
   try {
     const response = await fetch(apiUrl('/v1/inference/models'));
@@ -334,6 +505,10 @@ export function openRuntimeWebSocket(
       retry = setTimeout(connect, delay);
     };
   }
-  connect();
+  // Defer the first dial by a tick: React StrictMode and route remounts run the
+  // effect cleanup synchronously, and closing a socket that is still handshaking
+  // makes the browser log "closed before the connection is established". The
+  // tick lets that cleanup cancel before any socket exists.
+  retry = setTimeout(connect, 0);
   return () => { closed = true; if (retry) clearTimeout(retry); socket?.close(); };
 }

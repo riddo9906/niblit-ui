@@ -67,6 +67,35 @@ describe('doctor & control plane diagnostic endpoints (controlPlaneApi)', () => 
     expect(result.listeners[0]).toEqual({ host: '127.0.0.1', port: 8801, pid: 14288 });
   });
 
+  it('reads /control/providers and keeps the manager-reported flags', async () => {
+    const providerReport = {
+      contract: 'niblit.control-api/1',
+      active: 'qwen',
+      providers: [
+        { provider: 'qwen', available: true, reason: null, model: 'qwen3-8b' },
+        { provider: 'ruflo', available: false, reason: 'unavailable', model: null },
+      ],
+      available: 1,
+      total: 2,
+      probed_at: '2026-12-02T00:00:00Z',
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(providerReport), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const result = await controlPlaneApi.providers();
+    const [calledUrl] = fetchMock.mock.calls[0] as [string, RequestInit?];
+    expect(calledUrl).toContain('/control/providers');
+    expect(result.active).toBe('qwen');
+    expect(result.providers.find((entry) => entry.provider === 'ruflo')).toMatchObject({
+      available: false,
+      reason: 'unavailable',
+    });
+  });
+
   it('posts /control/architecture/verify to run architecture doctor verification', async () => {
     const verifyPayload = {
       counts: { services: 6, layers: 4 },
