@@ -1,5 +1,6 @@
 import { desktopBinding } from '../runtimeBinding';
 import { useEffect, useState } from 'react';
+import { CORE_ORIGIN } from '../config/runtime.generated';
 
 export interface Preferences {
   coreUrl: string; theme: 'dark' | 'light'; density: 'comfortable' | 'compact';
@@ -11,7 +12,7 @@ export interface Preferences {
   defaultModel: string; temperature: number; maxTokens: number;
 }
 export const defaultPreferences: Preferences = {
-  coreUrl: import.meta.env.VITE_NIBLIT_API_URL || 'http://127.0.0.1:8801',
+  coreUrl: import.meta.env.VITE_NIBLIT_API_URL || CORE_ORIGIN,
   theme: 'dark', density: 'comfortable', textScale: 100, reduceMotion: false,
   uiTransparency: 30, ambientBackground: true,
   liveUpdates: true, refreshSeconds: 10, eventLimit: 200, showRaw: false,

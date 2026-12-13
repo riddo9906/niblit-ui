@@ -1,5 +1,8 @@
 import { readPreferences } from '../lib/preferences';
 import { desktopBinding } from '../runtimeBinding';
+// The default origins are generated from the one runtime descriptor
+// (config/runtime.r23.json). Do not type a port here.
+import { CLOUD_ORIGIN, CORE_ORIGIN, MCS_BASE_URL } from './runtime.generated';
 
 const trimSlash = (value: string) => value.replace(/\/+$/, '');
 
@@ -52,7 +55,7 @@ export function getApiBaseUrl(): string {
   const bound = desktopBinding();
   if (bound?.core_url) return trimSlash(bound.core_url);
   const preferred = readPreferences().coreUrl;
-  return trimSlash(configuredRemote(preferred) || proxyOrigin() || preferred || 'http://127.0.0.1:8801');
+  return trimSlash(configuredRemote(preferred) || proxyOrigin() || preferred || CORE_ORIGIN);
 }
 
 export function getCloudBaseUrl(): string {
@@ -62,7 +65,7 @@ export function getCloudBaseUrl(): string {
   if (bound) return bound.cloud_url ? normalizeCloudRoot(bound.cloud_url) : '';
   const proxy = proxyOrigin();
   if (proxy) return normalizeCloudRoot(proxy);
-  return normalizeCloudRoot(import.meta.env.VITE_NIBLIT_CLOUD_URL || 'http://127.0.0.1:8791');
+  return normalizeCloudRoot(import.meta.env.VITE_NIBLIT_CLOUD_URL || CLOUD_ORIGIN);
 }
 
 export const API_BASE_URL = getApiBaseUrl();
@@ -81,11 +84,12 @@ export function cloudUrl(path: string): string {
 }
 
 /**
- * Market Cognition System base (…/mcs). The default is the local MCS desk on
- * `127.0.0.1:8798`. A remote page (the phone mirror) reaches MCS through its own
- * origin instead. An operator can override either with VITE_NIBLIT_MCS_URL — for
- * example at a dev server that proxies the MCS routes, when a local MCS refuses
- * the page's origin. `path` is the route below the base: mcsUrl('/view').
+ * Market Cognition System base (…/mcs). The default comes from the MCS
+ * declaration in the runtime descriptor. A remote page (the phone mirror)
+ * reaches MCS through its own origin instead. An operator can override either
+ * with VITE_NIBLIT_MCS_URL — for example at a dev server that proxies the MCS
+ * routes, when a local MCS refuses the page's origin. `path` is the route below
+ * the base: mcsUrl('/view').
  */
 export function getMcsBaseUrl(): string {
   const override = (import.meta.env.VITE_NIBLIT_MCS_URL || '').trim();
@@ -94,7 +98,7 @@ export function getMcsBaseUrl(): string {
   // loopback page uses the local service.
   const proxy = proxyOrigin();
   if (proxy) return `${trimSlash(proxy)}/mcs`;
-  return 'http://127.0.0.1:8798/mcs';
+  return MCS_BASE_URL;
 }
 
 export function mcsUrl(path: string): string {

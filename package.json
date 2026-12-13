@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node scripts/scoped-build.mjs",
+    "runtime:generate": "node scripts/generate-runtime-config.mjs",
+    "runtime:check": "node scripts/generate-runtime-config.mjs --check",
+    "build": "node scripts/generate-runtime-config.mjs --check && node scripts/scoped-build.mjs",
     "preview": "vite preview --host 127.0.0.1",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
