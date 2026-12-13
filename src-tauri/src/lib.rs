@@ -5,7 +5,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
+use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{ipc::Channel, Emitter, Manager};
+
+mod browser;
 
 const BOUNTYFORGE_ROOT: &str = r"D:\BountyForge\bountyforge-0.2.0-windows";
 
@@ -332,6 +335,100 @@ fn binding_from_health(health: &Value) -> Result<Value, String> {
     Ok(binding)
 }
 
+/// Window geometry the MCS desk remembers between launches. Physical pixels,
+/// so a restored window lands on the same spot at the same display scale.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct McsWindowGeometry {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+}
+
+fn mcs_geometry_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|dir| dir.join("mcs-window.json"))
+}
+
+/// Open the Market Cognition System window, or focus it when it already exists.
+/// The desk is read-only: this creates a window and nothing else.
+fn open_mcs_window_impl(app: &tauri::AppHandle) -> Result<String, String> {
+    let label = "niblit-mcs";
+
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.unminimize();
+        window
+            .set_focus()
+            .map_err(|_| "Could not focus the existing MCS window".to_string())?;
+        return Ok(label.to_string());
+    }
+
+    let geometry = mcs_geometry_path(app)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<McsWindowGeometry>(&raw).ok())
+        .filter(|saved| saved.width >= 700 && saved.height >= 500);
+
+    let init_script = "window.__NIBLIT_MCS__ = '1'; try { if (window.location.origin && window.location.origin !== 'null') { window.history.replaceState(null, '', '/mcs'); } } catch (_e) {}";
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        label,
+        tauri::WebviewUrl::App("index.html?mcs=1".into()),
+    )
+    .initialization_script(init_script)
+    .title("MCS")
+    .inner_size(1440.0, 940.0)
+    .min_inner_size(1024.0, 680.0)
+    .resizable(true);
+
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/mcs.png")) {
+        builder = builder
+            .icon(icon)
+            .map_err(|_| "Could not apply the MCS window icon".to_string())?;
+    }
+
+    let window = builder
+        .build()
+        .map_err(|_| "Could not create the MCS window".to_string())?;
+
+    if let Some(saved) = geometry {
+        let _ = window.set_size(tauri::PhysicalSize::new(saved.width, saved.height));
+        let _ = window.set_position(tauri::PhysicalPosition::new(saved.x, saved.y));
+    }
+
+    let app_for_close = app.clone();
+    let window_for_close = window.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            // Inner size is what set_size restores; outer size would grow the
+            // window by the frame on every save and restore cycle.
+            if let (Ok(size), Ok(position)) = (
+                window_for_close.inner_size(),
+                window_for_close.outer_position(),
+            ) {
+                if let Some(path) = mcs_geometry_path(&app_for_close) {
+                    let saved = McsWindowGeometry {
+                        width: size.width,
+                        height: size.height,
+                        x: position.x,
+                        y: position.y,
+                    };
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(raw) = serde_json::to_string(&saved) {
+                        let _ = std::fs::write(path, raw);
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = app.emit("niblit://mcs-opened", label);
+    window
+        .set_focus()
+        .map_err(|_| "MCS window opened but could not be focused".to_string())?;
+    Ok(label.to_string())
+}
+
 fn allowed_console(console_id: &str) -> Option<(&'static str, &'static str)> {
     match console_id {
         "bountyforge" => Some(("BountyForge Console", "bountyforge")),
@@ -388,6 +485,11 @@ mod console_commands {
         let _ = app.emit("niblit://console-opened", &label);
         window.set_focus().map_err(|_| "Console opened but could not be focused".to_string())?;
         Ok(label)
+    }
+
+    #[tauri::command]
+    pub async fn open_mcs_window(app: tauri::AppHandle) -> Result<String, String> {
+        super::open_mcs_window_impl(&app)
     }
 
     #[tauri::command]
@@ -914,8 +1016,34 @@ fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            // A menu entry that opens the MCS desk on its own.
+            let handle = app.handle();
+            let mcs_item = MenuItem::with_id(handle, "open-mcs", "Market Cognition (MCS)", true, None::<&str>)?;
+            let window_menu = SubmenuBuilder::new(handle, "Window").item(&mcs_item).build()?;
+            let file_menu = SubmenuBuilder::new(handle, "File")
+                .item(&PredefinedMenuItem::close_window(handle, Some("Close"))?)
+                .item(&PredefinedMenuItem::quit(handle, Some("Exit"))?)
+                .build()?;
+            let menu = MenuBuilder::new(handle).item(&file_menu).item(&window_menu).build()?;
+            app.set_menu(menu)?;
+            app.on_menu_event(|app, event| {
+                if event.id().as_ref() == "open-mcs" {
+                    let _ = open_mcs_window_impl(app);
+                }
+            });
+            // Proof and smoke-test hook: open the desk window at launch. It does
+            // nothing unless the variable is set.
+            if std::env::var("NIBLIT_MCS_AUTOSTART").is_ok() {
+                if let Err(error) = open_mcs_window_impl(app.handle()) {
+                    eprintln!("MCS autostart failed: {error}");
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             console_commands::desktop_binding,
+            console_commands::open_mcs_window,
             console_commands::open_standalone_console,
             console_commands::open_standalone_ndc,
             console_commands::probe_niblit_services,
@@ -925,7 +1053,23 @@ pub fn run() {
             console_commands::run_bountyforge_doctor_stream,
             console_commands::list_ollama_models,
             console_commands::measure_skill_mirror_parity,
-            console_commands::ollama_chat_stream
+            console_commands::ollama_chat_stream,
+            // Embedded browser views for the Browser workspace (child WebView2).
+            browser::browser_create,
+            browser::browser_set_bounds,
+            browser::browser_show,
+            browser::browser_hide,
+            browser::browser_close,
+            browser::browser_close_all,
+            browser::browser_navigate,
+            browser::browser_reload,
+            browser::browser_back,
+            browser::browser_forward,
+            browser::browser_stop,
+            browser::browser_zoom,
+            browser::browser_inspect,
+            browser::browser_state,
+            browser::browser_list
         ])
         .run(tauri::generate_context!())
         .expect("error while running Niblit desktop shell");

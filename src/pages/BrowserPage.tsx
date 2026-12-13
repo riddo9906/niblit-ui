@@ -30,6 +30,39 @@ import {
 const SEARCH_PROVIDER = import.meta.env.VITE_NIBLIT_SEARCH_URL || 'https://duckduckgo.com/?q=';
 const HOME = 'https://en.wikipedia.org/wiki/Steel';
 
+/**
+ * The open tabs of this window. It lives in `sessionStorage` so leaving the
+ * Browser workspace hides the embedded views instead of throwing them away:
+ * coming back finds the same tab ids, so the same live pages are shown again.
+ */
+const VIEW_STATE_KEY = 'niblit.browser.workspace.v1';
+
+interface SavedBrowser {
+  sessionId: string;
+  activeId: string;
+  tabs: Array<{ tabId: string; url: string; title: string }>;
+}
+
+function readSavedBrowser(): SavedBrowser | null {
+  try {
+    const raw = window.sessionStorage.getItem(VIEW_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedBrowser;
+    if (!parsed || typeof parsed.sessionId !== 'string' || !Array.isArray(parsed.tabs) || parsed.tabs.length === 0) {
+      return null;
+    }
+    const tabs = parsed.tabs.filter((tab) => tab && typeof tab.tabId === 'string' && tab.tabId);
+    if (!tabs.length) return null;
+    return {
+      sessionId: parsed.sessionId,
+      activeId: tabs.some((tab) => tab.tabId === parsed.activeId) ? parsed.activeId : tabs[0].tabId,
+      tabs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface Tab {
   tabId: string;
   sessionId: string;
@@ -53,6 +86,23 @@ function sleep(ms: number) {
   return new Promise<void>((resolve) => { window.setTimeout(resolve, ms); });
 }
 
+/**
+ * The panel rectangle in window coordinates. The child view is positioned
+ * against the window, while `getBoundingClientRect` is relative to the scrolled
+ * viewport, so the scroll offset is added back in.
+ */
+function viewportBounds(element: HTMLElement | null): { x: number; y: number; width: number; height: number } | null {
+  if (!element) return null;
+  const rect = element.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return null;
+  return {
+    x: rect.left + window.scrollX,
+    y: rect.top + window.scrollY,
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
 function originOf(url: string): string {
   try {
     return new URL(url).host;
@@ -63,11 +113,18 @@ function originOf(url: string): string {
 
 export default function BrowserPage() {
   const [params, setParams] = useSearchParams();
+  const savedRef = useRef<SavedBrowser | null>(readSavedBrowser());
   const [host, setHost] = useState<BrowserHost | null>(null);
-  const [sessionId, setSessionId] = useState<string>('');
-  const [tabs, setTabs] = useState<Tab[]>([]);
-  const [activeId, setActiveId] = useState<string>('');
-  const [address, setAddress] = useState<string>(HOME);
+  const [sessionId, setSessionId] = useState<string>(savedRef.current?.sessionId ?? '');
+  const [tabs, setTabs] = useState<Tab[]>(() => (savedRef.current?.tabs ?? []).map((tab) => ({
+    tabId: tab.tabId, sessionId: savedRef.current?.sessionId ?? '', title: tab.title || originOf(tab.url),
+    url: tab.url, state: 'ready', loading: false, secure: tab.url.startsWith('https://'), error: null,
+  })));
+  const [activeId, setActiveId] = useState<string>(savedRef.current?.activeId ?? '');
+  const [address, setAddress] = useState<string>(() => {
+    const saved = savedRef.current;
+    return saved?.tabs.find((tab) => tab.tabId === saved.activeId)?.url ?? HOME;
+  });
   const [panelOpen, setPanelOpen] = useState(params.get('panel') === '1');
   const [panelWidth, setPanelWidth] = useState(340);
   const [pageInfo, setPageInfo] = useState<InspectionRecord | null>(null);
@@ -89,7 +146,7 @@ export default function BrowserPage() {
   const handledUrl = useRef<string>('');
   const created = useRef<Set<string>>(new Set());
   const creating = useRef<Map<string, Promise<void>>>(new Map());
-  const sessionRef = useRef('');
+  const sessionRef = useRef(savedRef.current?.sessionId ?? '');
   const hostRef = useRef<BrowserHost | null>(null);
   const tabsRef = useRef<Tab[]>([]);
   tabsRef.current = tabs;
@@ -134,6 +191,19 @@ export default function BrowserPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The host refuses every download; say so instead of failing silently.
+  useEffect(() => {
+    if (!host || host.kind !== 'tauri') return;
+    let off: (() => void) | undefined;
+    void (async () => {
+      const { listen } = await import('@tauri-apps/api/event');
+      off = await listen<{ tab_id: string; url: string }>('browser://download-refused', (event) => {
+        setNotice(`Download refused: ${event.payload.url}. The browser workspace does not save files yet.`);
+      });
+    })().catch(() => undefined);
+    return () => { off?.(); };
+  }, [host]);
+
   useEffect(() => {
     browserApi.internetCapabilities()
       .then((caps) => { setCloud(caps.cloud); setSemantic(caps.semantic_index); })
@@ -142,6 +212,9 @@ export default function BrowserPage() {
 
   // ── session bootstrap ──────────────────────────────────────────────────
   useEffect(() => {
+    // A restored workspace keeps its Core session and tab ids; only a fresh
+    // visit asks Core for a new session and tab.
+    if (savedRef.current) return;
     let cancelled = false;
     (async () => {
       try {
@@ -175,9 +248,8 @@ export default function BrowserPage() {
     const sync = () => {
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(async () => {
-        const rect = element.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) return;
-        const bounds = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+        const bounds = viewportBounds(element);
+        if (!bounds) return;
         try {
           if (!created.current.has(activeTab.tabId)) {
             // ResizeObserver and the first layout pass can both run before the
@@ -204,9 +276,14 @@ export default function BrowserPage() {
     const observer = new ResizeObserver(sync);
     observer.observe(element);
     window.addEventListener('resize', sync);
+    // A scroll or a late layout change moves the panel without resizing it, so
+    // the bounds are re-checked on a slow tick as well. The page must never sit
+    // over the toolbar, the sidebar or another workspace.
+    const tick = window.setInterval(sync, 500);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', sync);
+      window.clearInterval(tick);
       window.cancelAnimationFrame(frame);
     };
   }, [host, activeTab, panelWidth, panelOpen]);
@@ -223,26 +300,29 @@ export default function BrowserPage() {
 
   useEffect(() => {
     if (!host || host.kind !== 'tauri') return;
+    // Closing the window ends the views; leaving the workspace only hides them.
     const closeAll = () => { void host.closeAll().catch(() => undefined); };
     window.addEventListener('pagehide', closeAll);
     return () => {
       window.removeEventListener('pagehide', closeAll);
-      tabsRef.current.forEach((tab) => { void host.close(tab.tabId).catch(() => undefined); });
+      tabsRef.current.forEach((tab) => { void host.hide(tab.tabId).catch(() => undefined); });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [host]);
 
-  // A previous page load may have left embedded views behind; the host removes
-  // them before a new session starts.
+  // Remember the open tabs so coming back to the workspace shows the same pages
+  // in the same place instead of a blank panel.
   useEffect(() => {
-    let disposed = false;
-    (async () => {
-      const resolved = await getBrowserHost();
-      if (disposed || resolved.kind !== 'tauri') return;
-      await resolved.closeAll().catch(() => 0);
-    })();
-    return () => { disposed = true; };
-  }, []);
+    if (!sessionRef.current || tabs.length === 0) return;
+    try {
+      const saved: SavedBrowser = {
+        sessionId: sessionRef.current,
+        activeId,
+        tabs: tabs.map((tab) => ({ tabId: tab.tabId, url: tab.url, title: tab.title })),
+      };
+      window.sessionStorage.setItem(VIEW_STATE_KEY, JSON.stringify(saved));
+    } catch { /* a full quota must never break browsing */ }
+  }, [tabs, activeId, sessionId]);
 
   useEffect(() => {
     if (activeTab?.url) setAddress(activeTab.url);
@@ -335,9 +415,9 @@ export default function BrowserPage() {
       setAddress(url || '');
       setPageInfo(null);
       if (url && host && host.kind === 'tauri') {
-        const bounds = viewportRef.current?.getBoundingClientRect();
+        const bounds = viewportBounds(viewportRef.current);
         if (bounds && !creating.current.has(tab.tab_id) && !created.current.has(tab.tab_id)) {
-          const pending = host.create(tab.tab_id, url, { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height })
+          const pending = host.create(tab.tab_id, url, bounds)
             .then(() => { created.current.add(tab.tab_id); })
             .finally(() => { creating.current.delete(tab.tab_id); });
           creating.current.set(tab.tab_id, pending);
