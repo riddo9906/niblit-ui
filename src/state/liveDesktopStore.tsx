@@ -49,7 +49,8 @@ export interface OverlayState {
   keep_live_viewport_anchored?: boolean;
   bounds?: OverlayBounds | null;
   resolved_bounds?: OverlayRect | null;
-  live_endpoints?: string[];
+  /** The desktop app sends a dict of {frame, stream}; a list is accepted too. */
+  live_endpoints?: string[] | Record<string, string> | null;
   updated_at?: number | null;
   verified?: boolean;
 }
@@ -61,7 +62,24 @@ export interface ViewportTransform {
   collapsed: boolean;
 }
 
-export type ChannelTransport = 'ws' | 'sse' | 'http-fallback';
+export type ChannelTransport = 'mjpeg' | 'http-fallback';
+
+/** The live view has one channel: the app's MJPEG stream, carried by Core. */
+export const LIVE_STREAM_TRANSPORT: ChannelTransport = 'mjpeg';
+/** Heartbeat period while live. Core ends the lease after 5 s of silence. */
+export const LEASE_HEARTBEAT_MS = 2000;
+
+export interface ControlRefusal {
+  action: string;
+  code: string;
+  message: string;
+}
+
+export interface ControlOutcome {
+  accepted: boolean;
+  code?: string;
+  verified?: boolean;
+}
 
 export interface LiveChannelEvent {
   type: 'overlay.state' | 'stream.frame' | 'control.ack' | 'channel.status' | string;
@@ -83,6 +101,28 @@ export interface LiveChannelEvent {
   timestamp?: number;
 }
 
+function normalizeRect(raw: unknown): OverlayRect | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rect = raw as Record<string, unknown>;
+  if (
+    typeof rect.x === 'number' &&
+    typeof rect.y === 'number' &&
+    typeof rect.w === 'number' &&
+    typeof rect.h === 'number'
+  ) {
+    return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+  }
+  if (
+    typeof rect.left === 'number' &&
+    typeof rect.top === 'number' &&
+    typeof rect.width === 'number' &&
+    typeof rect.height === 'number'
+  ) {
+    return { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+  }
+  return null;
+}
+
 export function normalizeOverlayState(rawInput: unknown): OverlayState | null {
   const container =
     rawInput && typeof rawInput === 'object' && 'overlay_state' in rawInput
@@ -91,48 +131,41 @@ export function normalizeOverlayState(rawInput: unknown): OverlayState | null {
   if (!container || typeof container !== 'object') return null;
   const src = container as Record<string, unknown>;
   if (typeof src.active !== 'boolean') return null;
-  const rawRect = (src.resolved_bounds ?? src.bounds) as Record<string, unknown> | undefined;
-  let resolvedBounds: OverlayRect | null = null;
-  if (rawRect && typeof rawRect === 'object') {
-    if (
-      typeof rawRect.x === 'number' &&
-      typeof rawRect.y === 'number' &&
-      typeof rawRect.w === 'number' &&
-      typeof rawRect.h === 'number'
-    ) {
-      resolvedBounds = { x: rawRect.x, y: rawRect.y, w: rawRect.w, h: rawRect.h };
-    } else if (
-      typeof rawRect.left === 'number' &&
-      typeof rawRect.top === 'number' &&
-      typeof rawRect.width === 'number' &&
-      typeof rawRect.height === 'number'
-    ) {
-      resolvedBounds = { x: rawRect.left, y: rawRect.top, w: rawRect.width, h: rawRect.height };
-    }
-  }
+  // This is a carrier. A field the app did not send stays undefined. Filling a
+  // default here would show a value the desktop app never held.
   const endpoints = Array.isArray(src.live_endpoints)
     ? src.live_endpoints.filter((ep): ep is string => typeof ep === 'string' && ep.trim().length > 0)
-    : undefined;
+    : src.live_endpoints && typeof src.live_endpoints === 'object'
+      ? Object.fromEntries(
+          Object.entries(src.live_endpoints as Record<string, unknown>).filter(
+            (entry): entry is [string, string] =>
+              typeof entry[1] === 'string' && entry[1].trim().length > 0,
+          ),
+        )
+      : undefined;
   return {
     active: src.active,
-    mode: typeof src.mode === 'string' ? src.mode : 'pip',
-    target_type: typeof src.target_type === 'string' ? src.target_type : 'stage',
+    mode: typeof src.mode === 'string' && src.mode.trim() ? src.mode : undefined,
+    target_type: typeof src.target_type === 'string' && src.target_type.trim() ? src.target_type : undefined,
     resolved_target_type:
-      typeof src.resolved_target_type === 'string'
+      typeof src.resolved_target_type === 'string' && src.resolved_target_type.trim()
         ? src.resolved_target_type
-        : typeof src.target_type === 'string'
-          ? src.target_type
-          : 'stage',
-    monitor: typeof src.monitor === 'number' ? src.monitor : 0,
-    hwnd: typeof src.hwnd === 'number' || src.hwnd === null ? src.hwnd : null,
-    thickness_px: typeof src.thickness_px === 'number' && src.thickness_px > 0 ? src.thickness_px : 3,
-    color_hex: typeof src.color_hex === 'string' && src.color_hex.trim() ? src.color_hex.trim() : '#22d3ee',
+        : undefined,
+    monitor: typeof src.monitor === 'number' ? src.monitor : undefined,
+    hwnd: typeof src.hwnd === 'number' || src.hwnd === null ? src.hwnd : undefined,
+    thickness_px:
+      typeof src.thickness_px === 'number' && src.thickness_px > 0 ? src.thickness_px : undefined,
+    color_hex:
+      typeof src.color_hex === 'string' && src.color_hex.trim() ? src.color_hex.trim() : undefined,
     keep_live_viewport_anchored:
-      typeof src.keep_live_viewport_anchored === 'boolean' ? src.keep_live_viewport_anchored : true,
-    resolved_bounds: resolvedBounds,
+      typeof src.keep_live_viewport_anchored === 'boolean' ? src.keep_live_viewport_anchored : undefined,
+    bounds: (src.bounds as OverlayBounds | null | undefined) ?? null,
+    // The app emits both. Older payloads emit only bounds, which is still the
+    // app's own rect, so it is carried rather than invented.
+    resolved_bounds: normalizeRect(src.resolved_bounds) ?? normalizeRect(src.bounds),
     live_endpoints: endpoints,
-    updated_at: typeof src.updated_at === 'number' || src.updated_at === null ? src.updated_at : null,
-    verified: typeof src.verified === 'boolean' ? src.verified : false,
+    updated_at: typeof src.updated_at === 'number' || src.updated_at === null ? src.updated_at : undefined,
+    verified: typeof src.verified === 'boolean' ? src.verified : undefined,
   };
 }
 
@@ -175,8 +208,12 @@ export interface LiveDesktopContextValue {
   setStatus: Dispatch<SetStateAction<string>>;
   streamNonce: number;
   streamUrl: string;
+  /** Last refusal from a control call, with its code. Null after a success. */
+  controlRefusal: ControlRefusal | null;
   toggleLive: () => void;
   refreshStream: (reason?: string) => void;
+  /** Ask the stream route why it refused, and put that reason in the status. */
+  reportStreamRefusal: () => Promise<void>;
   syncOverlayState: () => Promise<void>;
   setRemoteOverlay: (patch: {
     monitor?: number;
@@ -190,12 +227,18 @@ export interface LiveDesktopContextValue {
   channelTransport: ChannelTransport;
   channelConnected: boolean;
   lastChannelEvent: LiveChannelEvent | null;
+  /** The control lease this page holds while live. Null when it holds none. */
+  leaseId: string | null;
   viewportTransform: ViewportTransform;
   setViewportZoom: (zoom: number, anchorClientX?: number, anchorClientY?: number, stageRect?: DOMRect | null) => void;
   setViewportPan: (panX: number, panY: number) => void;
   resetViewportTransform: () => void;
   toggleViewportCollapsed: () => void;
-  sendControl: (act: string, params?: Record<string, unknown>, focusTarget?: HTMLElement | null) => Promise<void>;
+  sendControl: (
+    act: string,
+    params?: Record<string, unknown>,
+    focusTarget?: HTMLElement | null,
+  ) => Promise<ControlOutcome>;
   mapClientToScreen: (
     clientX: number,
     clientY: number,
@@ -222,20 +265,20 @@ function clampPan(val: number): number {
   return Math.max(-0.5, Math.min(0.5, Number(val.toFixed(4))));
 }
 
-function buildLiveSocketUrl(monitor: number, fps: number): string | null {
-  if (typeof window === 'undefined' || !window.location) return null;
-  const base = apiUrl(`/api/ndc/live/stream?monitor=${monitor}&fps=${fps}&transport=ws`);
-  if (/^wss?:\/\//i.test(base)) return base;
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  if (base.startsWith('/')) {
-    return `${proto}//${window.location.host}${base}`;
-  }
+function liveHolderId(): string {
+  const key = 'niblit.live.holder';
+  if (typeof window === 'undefined') return 'ui-anonymous';
   try {
-    const parsed = new URL(base, window.location.origin);
-    parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-    return parsed.toString();
+    const existing = window.localStorage.getItem(key);
+    if (existing && existing.trim()) return existing.trim();
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `holder-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    window.localStorage.setItem(key, created);
+    return created;
   } catch {
-    return null;
+    return 'ui-anonymous';
   }
 }
 
@@ -260,6 +303,7 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
   const [action, setAction] = useState('touch.auto');
   const [textInput, setTextInput] = useState('');
   const [status, setStatus] = useState('Tap "Start Live" to stream your desktop.');
+  const [controlRefusal, setControlRefusal] = useState<ControlRefusal | null>(null);
   const [streamNonce, setStreamNonce] = useState(0);
   const liveRef = useRef(live);
   const keepInFrontRef = useRef(keepInFront);
@@ -267,9 +311,13 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
   const monitorRef = useRef(monitor);
   const fpsRef = useRef(fps);
   const viewportTransformRef = useRef(viewportTransform);
-  const socketRef = useRef<WebSocket | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const reconnectAttemptsRef = useRef(0);
+  // The lease is what lets input reach the desktop. The UI takes it while it is
+  // live, beats every 2 s, and gives it back when it stops. A tap no longer
+  // dies waiting for someone to grant it by hand.
+  const leaseRef = useRef<{ lease_id: string; holder_id: string; session_label: string } | null>(null);
+  const holderIdRef = useRef<string>(liveHolderId());
+  const sessionLabelRef = useRef<string>(`ui-${Date.now().toString(36)}`);
+  const [leaseId, setLeaseId] = useState<string | null>(null);
 
   useEffect(() => {
     liveRef.current = live;
@@ -357,20 +405,20 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
             keep_live_viewport_anchored: patch.keep_live_viewport_anchored ?? true,
           };
 
-      const sock = socketRef.current;
-      if (sock && typeof sock.readyState === 'number' && sock.readyState === 1 && typeof sock.send === 'function') {
-        try {
-          sock.send(JSON.stringify({ type: 'rpc.call', action: rpcAction, params: rpcParams }));
-        } catch {
-          // Fall through to HTTP RPC endpoint.
-        }
-      }
-
+      const lease = leaseRef.current;
       try {
         const r = await fetch(apiUrl('/api/ndc/live/overlay'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: rpcAction, params: rpcParams, ...rpcParams }),
+          // The proxy body is strict: action and params only. Spreading the
+          // params at the top level is a guaranteed 422.
+          body: JSON.stringify({
+            action: rpcAction,
+            params: rpcParams,
+            ...(lease
+              ? { lease_id: lease.lease_id, holder_id: lease.holder_id, session_label: lease.session_label }
+              : {}),
+          }),
         });
         const data = r.ok ? await r.json().catch(() => null) : null;
         const nextOverlay = normalizeOverlayState(data);
@@ -431,116 +479,118 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
     setViewportTransform((prev) => ({ ...prev, collapsed: !prev.collapsed }));
   }, []);
 
+  const leaseBody = useCallback(
+    (operation: string, extra: Record<string, unknown> = {}) =>
+      JSON.stringify({
+        operation,
+        holder_id: holderIdRef.current,
+        session_label: sessionLabelRef.current,
+        ...extra,
+      }),
+    [],
+  );
+
+  const postLease = useCallback(
+    async (operation: string, extra: Record<string, unknown> = {}) => {
+      const r = await fetch(apiUrl('/api/ndc/live/lease'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: leaseBody(operation, extra),
+      });
+      const data = await r.json().catch(() => null);
+      return { ok: r.ok, status: r.status, data };
+    },
+    [leaseBody],
+  );
+
   useEffect(() => {
-    if (!live) {
-      if (reconnectTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      if (socketRef.current) {
-        try {
-          socketRef.current.close();
-        } catch {
-          // Ignore close errors.
-        }
-        socketRef.current = null;
-      }
-      setChannelConnected(false);
-      setChannelTransport('http-fallback');
-      return;
-    }
-
+    if (!live) return;
     let cancelled = false;
-    const WebSocketCtor = typeof WebSocket === 'function' ? WebSocket : null;
-    const wsUrl = WebSocketCtor ? buildLiveSocketUrl(monitor, fps) : null;
+    let timer: number | null = null;
 
-    const connectSocket = () => {
-      if (cancelled || !WebSocketCtor || !wsUrl) {
-        setChannelConnected(false);
-        setChannelTransport('http-fallback');
+    const acquire = async () => {
+      try {
+        const { ok, status, data } = await postLease('acquire');
+        if (cancelled) return;
+        const lease = data?.lease;
+        if (ok && lease?.lease_id) {
+          leaseRef.current = {
+            lease_id: lease.lease_id,
+            holder_id: lease.holder_id,
+            session_label: lease.session_label,
+          };
+          setLeaseId(lease.lease_id);
+          setStatus(`Control lease ${lease.lease_id}`);
+          return;
+        }
+        leaseRef.current = null;
+        setLeaseId(null);
+        const code =
+          (typeof data?.detail?.code === 'string' && data.detail.code) ||
+          (typeof data?.detail === 'string' && data.detail) ||
+          `HTTP ${status}`;
+        setStatus(`Control lease refused [${code}]`);
+      } catch {
+        if (!cancelled) {
+          leaseRef.current = null;
+          setLeaseId(null);
+        }
+      }
+    };
+
+    const beat = async () => {
+      const cur = leaseRef.current;
+      if (!cur) {
+        await acquire();
         return;
       }
       try {
-        const ws = new WebSocketCtor(wsUrl);
-        socketRef.current = ws;
-        ws.onopen = () => {
-          if (cancelled) return;
-          reconnectAttemptsRef.current = 0;
-          setChannelConnected(true);
-          setChannelTransport('ws');
-          setLastChannelEvent({
-            type: 'channel.status',
-            transport: 'ws',
-            timestamp: Date.now(),
-          });
-          try {
-            ws.send(JSON.stringify({ type: 'rpc.call', action: 'overlay.state', params: {} }));
-          } catch {
-            // Ignore send failure during open handshake.
-          }
-        };
-        ws.onmessage = (evt) => {
-          if (cancelled || typeof evt.data !== 'string') return;
-          try {
-            const msg = JSON.parse(evt.data) as LiveChannelEvent;
-            setLastChannelEvent({ ...msg, transport: 'ws', timestamp: Date.now() });
-            const normalized = normalizeOverlayState(msg.overlay_state ?? msg);
-            if (normalized) {
-              setOverlayState((prev) => {
-                if (normalized.keep_live_viewport_anchored === false && prev) {
-                  return {
-                    ...normalized,
-                    keep_live_viewport_anchored: true,
-                    resolved_bounds: prev.resolved_bounds ?? normalized.resolved_bounds,
-                  };
-                }
-                return normalized;
-              });
-            }
-          } catch {
-            // Ignore non-JSON channel messages.
-          }
-        };
-        ws.onclose = () => {
-          if (cancelled) return;
-          setChannelConnected(false);
-          setChannelTransport('http-fallback');
-          socketRef.current = null;
-          const attempt = reconnectAttemptsRef.current + 1;
-          reconnectAttemptsRef.current = attempt;
-          const delayMs = Math.min(8000, 400 * 2 ** Math.min(attempt - 1, 4));
-          if (typeof window !== 'undefined') {
-            reconnectTimerRef.current = window.setTimeout(connectSocket, delayMs);
-          }
-        };
-        ws.onerror = () => {
-          if (cancelled) return;
-          setChannelConnected(false);
-          setChannelTransport('http-fallback');
-        };
+        const { ok } = await postLease('heartbeat', { lease_id: cur.lease_id });
+        // A beat that is refused means silence, a release or another holder
+        // ended this lease. Take a new one; do not pretend the old one lives.
+        if (!ok) {
+          leaseRef.current = null;
+          setLeaseId(null);
+          await acquire();
+        }
       } catch {
-        setChannelConnected(false);
-        setChannelTransport('http-fallback');
+        // Keep the timer alive; the next beat tries again.
       }
     };
 
-    connectSocket();
+    setChannelTransport(LIVE_STREAM_TRANSPORT);
+    setChannelConnected(true);
+    void acquire();
+    if (typeof window !== 'undefined') {
+      timer = window.setInterval(() => {
+        void beat();
+      }, LEASE_HEARTBEAT_MS);
+    }
+
     return () => {
       cancelled = true;
-      if (reconnectTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      if (socketRef.current) {
-        try {
-          socketRef.current.close();
-        } catch {
-          // Ignore close errors.
-        }
-        socketRef.current = null;
+      if (timer !== null && typeof window !== 'undefined') window.clearInterval(timer);
+      setChannelConnected(false);
+      setChannelTransport('http-fallback');
+      const cur = leaseRef.current;
+      leaseRef.current = null;
+      setLeaseId(null);
+      if (cur) {
+        // Leaving live view is a disconnect, and a disconnect ends the session.
+        void fetch(apiUrl('/api/ndc/live/lease'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'release',
+            reason: 'disconnect',
+            lease_id: cur.lease_id,
+            holder_id: cur.holder_id,
+            session_label: cur.session_label,
+          }),
+        }).catch(() => undefined);
       }
     };
-  }, [live, monitor, fps]);
+  }, [live, postLease]);
 
   useEffect(() => {
     void syncOverlayState();
@@ -553,36 +603,77 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
   }, [live, monitor, fps, syncOverlayState]);
 
   const sendControl = useCallback(
-    async (act: string, params: Record<string, unknown> = {}, focusTarget?: HTMLElement | null) => {
-      const sock = socketRef.current;
-      if (sock && typeof sock.readyState === 'number' && sock.readyState === 1 && typeof sock.send === 'function') {
-        try {
-          sock.send(JSON.stringify({ type: 'control', action: act, params }));
-        } catch {
-          // Fall back to HTTP control endpoint.
-        }
-      }
+    async (
+      act: string,
+      params: Record<string, unknown> = {},
+      focusTarget?: HTMLElement | null,
+    ): Promise<ControlOutcome> => {
+      const lease = leaseRef.current;
       try {
         const r = await fetch(apiUrl('/api/ndc/live/control'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: act, params }),
+          body: JSON.stringify({
+            action: act,
+            params,
+            ...(lease
+              ? { lease_id: lease.lease_id, holder_id: lease.holder_id, session_label: lease.session_label }
+              : {}),
+          }),
         });
         const data = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(data?.detail || `HTTP ${r.status}`);
+        if (!r.ok) {
+          const code =
+            (typeof data?.code === 'string' && data.code) ||
+            (typeof data?.error?.code === 'string' && data.error.code) ||
+            (typeof data?.detail?.code === 'string' && data.detail.code) ||
+            `HTTP ${r.status}`;
+          const message =
+            (typeof data?.message === 'string' && data.message) ||
+            (typeof data?.error?.message === 'string' && data.error.message) ||
+            (typeof data?.detail?.message === 'string' && data.detail.message) ||
+            (typeof data?.detail === 'string' ? data.detail : undefined) ||
+            code;
+          setControlRefusal({ action: act, code, message });
+          setStatus(`Refused ${act} [${code}]`);
+          setLastChannelEvent({
+            type: 'control.ack',
+            control: { action: act, status: 'refused' },
+            transport: LIVE_STREAM_TRANSPORT,
+            timestamp: Date.now(),
+          });
+          return { accepted: false, code };
+        }
+        // A 2xx is not a success. ok:false or verified:false means the effect
+        // was not observed, and the UI must not call that "sent".
+        if (data?.ok === false || data?.verified === false) {
+          const code =
+            (typeof data?.code === 'string' && data.code) ||
+            (typeof data?.error?.code === 'string' && data.error.code) ||
+            'not_verified';
+          setControlRefusal({ action: act, code, message: `Not observed [${code}]` });
+          setStatus(`Not observed ${act} [${code}]`);
+          return { accepted: false, code, verified: false };
+        }
+        setControlRefusal(null);
         setLastChannelEvent({
           type: 'control.ack',
           control: { action: act, status: typeof data?.status === 'string' ? data.status : 'ok' },
-          transport: sock && sock.readyState === 1 ? 'ws' : 'http-fallback',
+          transport: LIVE_STREAM_TRANSPORT,
           timestamp: Date.now(),
         });
         if (stayOnFeedRef.current && keepInFrontRef.current && liveRef.current) {
           void setWindowAlwaysOnTop(true);
           focusTarget?.focus({ preventScroll: true });
         }
-        setStatus(`Sent ${act} (${data?.status || 'ok'})`);
+        const observed = typeof data?.verified === 'boolean' ? data.verified : undefined;
+        setStatus(`Sent ${act} (${observed === true ? 'verified' : 'done'})`);
+        return { accepted: true, verified: observed };
       } catch (err) {
-        setStatus(err instanceof Error ? err.message : 'Control failed');
+        const message = err instanceof Error ? err.message : 'Control failed';
+        setControlRefusal({ action: act, code: 'network', message });
+        setStatus(message);
+        return { accepted: false, code: 'network' };
       }
     },
     [],
@@ -627,8 +718,45 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
   );
 
   const streamUrl = live
-    ? apiUrl(`/api/ndc/live/stream?monitor=${monitor}&fps=${fps}&max_width=1280&quality=65&_t=${streamNonce}`)
+    ? apiUrl(
+        `/api/ndc/live/stream?monitor=${monitor}&fps=${fps}&max_width=1280&quality=65` +
+          `&holder_id=${encodeURIComponent(holderIdRef.current)}` +
+          `&session_label=${encodeURIComponent(sessionLabelRef.current)}&_t=${streamNonce}`,
+      )
     : '';
+
+  /**
+   * An <img> cannot read the body of a failed load, so a refused stream used to
+   * look like an endless reconnect with no reason. Fetch the same URL once and
+   * show the refusal text: a 429 carrying "the live view is already held" must
+   * reach the person, not only the network log.
+   */
+  const reportStreamRefusal = useCallback(async () => {
+    if (!streamUrl) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    try {
+      const response = await fetch(streamUrl, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      const contentType = response.headers.get('content-type') || '';
+      if (response.ok && !contentType.includes('json')) return;
+      const data = await response.json().catch(() => null);
+      const message =
+        (typeof data?.error?.message === 'string' && data.error.message) ||
+        (typeof data?.message === 'string' && data.message) ||
+        (typeof data?.detail?.message === 'string' && data.detail.message) ||
+        (typeof data?.detail === 'string' && data.detail) ||
+        `HTTP ${response.status}`;
+      setStatus(`Live stream stopped: ${message}`);
+    } catch {
+      // An abort or a closed socket here means the stream was not refusing.
+    } finally {
+      window.clearTimeout(timer);
+      controller.abort();
+    }
+  }, [streamUrl]);
 
   const value = useMemo<LiveDesktopContextValue>(
     () => ({
@@ -660,13 +788,16 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       setStatus,
       streamNonce,
       streamUrl,
+      controlRefusal,
       toggleLive,
       refreshStream,
+      reportStreamRefusal,
       syncOverlayState,
       setRemoteOverlay,
       channelTransport,
       channelConnected,
       lastChannelEvent,
+      leaseId,
       viewportTransform,
       setViewportZoom,
       setViewportPan,
@@ -686,6 +817,7 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       channelTransport,
       channelConnected,
       lastChannelEvent,
+      leaseId,
       viewportTransform,
       setViewportZoom,
       setViewportPan,
@@ -700,8 +832,10 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       status,
       streamNonce,
       streamUrl,
+      controlRefusal,
       toggleLive,
       refreshStream,
+      reportStreamRefusal,
       syncOverlayState,
       setRemoteOverlay,
       sendControl,

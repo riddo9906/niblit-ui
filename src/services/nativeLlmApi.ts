@@ -86,7 +86,17 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.detail?.detail || data?.detail || `HTTP ${res.status}`);
+  if (!res.ok) {
+    // Core answers a refusal as {detail: {code, message, detail}}. Read the
+    // message; a nested object used to be stringified into "[object Object]".
+    const detail = data?.detail;
+    const message =
+      (detail && typeof detail === 'object' && typeof detail.message === 'string' && detail.message) ||
+      (detail && typeof detail === 'object' && typeof detail.detail === 'string' && detail.detail) ||
+      (typeof detail === 'string' && detail) ||
+      `HTTP ${res.status}`;
+    throw new Error(message);
+  }
   return data as T;
 }
 

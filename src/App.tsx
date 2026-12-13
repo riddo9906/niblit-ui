@@ -24,6 +24,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const ArchitecturePage = lazy(() => import('./pages/ArchitecturePage'));
 const ControlPlanePage = lazy(() => import('./pages/ControlPlanePage'));
 const MarketDeskPage = lazy(() => import('./pages/MarketDeskPage'));
+const McsPage = lazy(() => import('./pages/McsPage'));
 const IntelPage = lazy(() => import('./pages/IntelPage'));
 const BrowserPage = lazy(() => import('./pages/BrowserPage'));
 const CapabilitiesPage = lazy(() => import('./pages/CapabilitiesPage'));
@@ -66,6 +67,7 @@ function App() {
                 <Route path="/desk" element={<DeskPage />} />
                 <Route path="/control" element={<ControlPlanePage />} />
                 <Route path="/market" element={<MarketDeskPage />} />
+                <Route path="/mcs" element={<McsPage />} />
                 <Route path="/intel" element={<IntelPage />} />
                 <Route path="/browser" element={<BrowserPage />} />
                 <Route path="/capabilities" element={<CapabilitiesPage />} />

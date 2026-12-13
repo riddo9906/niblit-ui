@@ -53,6 +53,7 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
     label: 'Operations',
     items: [
       { to: '/market', label: 'Market desk', sub: 'Research & execution', icon: 'trade' },
+      { to: '/mcs', label: 'Market cognition', sub: 'Read-only MCS view', icon: 'brain' },
       { to: '/commands', label: 'Command', sub: 'All capabilities', icon: 'cmd' },
       { to: '/desktop', label: 'Desktop Commander', sub: 'Governed desktop', icon: 'desktop' },
       { to: '/live', label: 'Live Remote View', sub: 'Stream & control', icon: 'desktop' },
@@ -205,6 +206,12 @@ function StatusBar({
   );
 }
 
+/** The MCS window is a dedicated desk, not an app launch: it opens straight
+ * onto the desk instead of the launch overlay. */
+function inMcsWindow(): boolean {
+  return typeof window !== 'undefined' && (window as Window & { __NIBLIT_MCS__?: string }).__NIBLIT_MCS__ === '1';
+}
+
 export default function AppShell({ children }: { children: ReactNode }) {
   const preferences = usePreferences();
   useEffect(() => {
@@ -274,7 +281,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
         contextOpen={contextOpen}
       />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
-      {boot.visible && <BootScreen onDone={boot.close} />}
+      {boot.visible && !inMcsWindow() && <BootScreen onDone={boot.close} />}
     </div>
   );
 }

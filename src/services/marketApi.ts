@@ -1,4 +1,4 @@
-import { apiUrl } from '../config/api';
+import { apiUrl, cloudUrl } from '../config/api';
 
 /** Typed client for the Niblit market intelligence surface. */
 
@@ -297,8 +297,8 @@ export interface GovernancePolicy {
   updated_at: number;
 }
 
-/** Core-proxied governed control surface. The browser never holds the Cloud
- * service token; Core forwards it server-side. */
+/** Governed control surface. Mode and readiness reads come from Cloud
+ * directly; the browser never holds the Cloud service token. */
 export interface GovernedMode {
   mode: 'paper' | 'demo' | 'live';
   persisted?: boolean;
@@ -327,9 +327,34 @@ export interface GovernedDispatch {
   receipt?: Record<string, unknown>;
 }
 
+async function cloudRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(cloudUrl(path), {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    signal: init?.signal ?? AbortSignal.timeout(30000),
+  });
+  const text = await response.text();
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = text;
+    }
+  }
+  if (!response.ok) {
+    const record = (payload ?? {}) as Record<string, unknown>;
+    const detail = record.detail;
+    const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return payload as T;
+}
+
 export const governedApi = {
-  mode: () => request<GovernedMode>('/api/trading/governed/mode'),
-  readiness: () => request<Record<string, unknown>>('/api/trading/governed/readiness'),
+  // Cloud is the executor: mode and readiness are read from Cloud, not Core.
+  mode: () => cloudRequest<GovernedMode>('/trading/governed/mode'),
+  readiness: () => cloudRequest<Record<string, unknown>>('/trading/governed/readiness'),
   setMode: (mode: GovernedMode['mode'], confirmLive = false) =>
     request<GovernedMode>('/api/trading/governed/mode', {
       method: 'POST',

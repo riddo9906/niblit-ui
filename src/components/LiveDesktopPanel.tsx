@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, typ
 import { useLocation } from 'react-router-dom';
 import { useLiveDesktop } from '../state/liveDesktopStore';
 
-type TouchFeedback = { xPct: number; yPct: number; label: string; id: number };
+type FeedbackTone = 'ok' | 'refused';
+type TouchFeedback = { xPct: number; yPct: number; label: string; id: number; tone: FeedbackTone };
 
 export default function LiveDesktopPanel() {
   const { pathname } = useLocation();
@@ -31,8 +32,10 @@ export default function LiveDesktopPanel() {
     setTextInput,
     status,
     streamUrl,
+    controlRefusal,
     toggleLive,
     refreshStream,
+    reportStreamRefusal,
     syncOverlayState,
     setRemoteOverlay,
     channelTransport,
@@ -70,10 +73,11 @@ export default function LiveDesktopPanel() {
   const keepAnchored = overlayState?.keep_live_viewport_anchored !== false;
   const overlayActive =
     borderOverlay && Boolean(overlayState?.active && live);
+  // The app owns the thickness. If it sent none, show none.
   const overlayThickness =
     typeof overlayState?.thickness_px === 'number' && overlayState.thickness_px > 0
       ? overlayState.thickness_px
-      : 3;
+      : null;
   const overlayColor =
     typeof overlayState?.color_hex === 'string' && overlayState.color_hex.trim()
       ? overlayState.color_hex.trim()
@@ -109,7 +113,12 @@ export default function LiveDesktopPanel() {
     };
   }, []);
 
-  function showFeedback(clientX: number, clientY: number, label: string) {
+  function showFeedback(
+    clientX: number,
+    clientY: number,
+    label: string,
+    tone: FeedbackTone = 'ok',
+  ) {
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
@@ -117,10 +126,30 @@ export default function LiveDesktopPanel() {
     const xPct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
     const yPct = Math.max(0, Math.min(100, ((clientY - rect.top) / rect.height) * 100));
     const id = Date.now();
-    setFeedback({ xPct, yPct, label, id });
+    setFeedback({ xPct, yPct, label, id, tone });
     window.setTimeout(() => {
       setFeedback((cur) => (cur?.id === id ? null : cur));
-    }, 550);
+    }, tone === 'refused' ? 1800 : 550);
+  }
+
+  /** Mark a control after the desktop app answers, never before.
+   *  A refusal draws a red mark with its code. The blue "sent" mark would be a
+   *  guess about delivery, so it is only drawn for an accepted action. */
+  function sendWithFeedback(
+    clientX: number,
+    clientY: number,
+    act: string,
+    params: Record<string, unknown>,
+    label: string,
+  ) {
+    if (!live) return;
+    void sendControl(act, params, stageRef.current).then((outcome) => {
+      if (outcome.accepted) {
+        showFeedback(clientX, clientY, label, 'ok');
+      } else {
+        showFeedback(clientX, clientY, `Refused: ${outcome.code ?? 'refused'}`, 'refused');
+      }
+    });
   }
 
   function clearHoldTimer() {
@@ -167,8 +196,7 @@ export default function LiveDesktopPanel() {
       state.holdTimer = window.setTimeout(() => {
         if (pointerStateRef.current?.pointerId === e.pointerId && !pointerStateRef.current.moved) {
           pointerStateRef.current.longPressed = true;
-          showFeedback(e.clientX, e.clientY, 'Right Click');
-          void sendControl('input.right_click', { x: pt.x, y: pt.y }, stageRef.current);
+          sendWithFeedback(e.clientX, e.clientY, 'input.right_click', { x: pt.x, y: pt.y }, 'Right Click');
         }
       }, 520);
     }
@@ -192,7 +220,10 @@ export default function LiveDesktopPanel() {
           const pt = mapClientToScreen(e.clientX, e.clientY, imgRef.current);
           const amount = dy > 0 ? 3 : -3;
           pinchScrollLastYRef.current = avgY;
-          if (pt) void sendControl('input.scroll', { amount, x: pt.x, y: pt.y }, stageRef.current);
+          if (pt) {
+            sendWithFeedback(e.clientX, e.clientY, 'input.scroll',
+              { amount, x: pt.x, y: pt.y }, amount > 0 ? 'Scroll ↑' : 'Scroll ↓');
+          }
         }
       }
       return;
@@ -226,29 +257,29 @@ export default function LiveDesktopPanel() {
       if (action === 'touch.scroll') {
         const dy = e.clientY - cur.startClientY;
         const amount = Math.max(-10, Math.min(10, Math.round(dy / 25))) || (dy >= 0 ? 2 : -2);
-        showFeedback(e.clientX, e.clientY, amount > 0 ? 'Scroll ↑' : 'Scroll ↓');
-        void sendControl('input.scroll', { amount, x: cur.startScreenX, y: cur.startScreenY }, stageRef.current);
+        sendWithFeedback(e.clientX, e.clientY, 'input.scroll',
+          { amount, x: cur.startScreenX, y: cur.startScreenY },
+          amount > 0 ? 'Scroll ↑' : 'Scroll ↓');
         return;
       }
       if (action === 'input.move') {
-        showFeedback(e.clientX, e.clientY, 'Move');
-        void sendControl('input.move', { x: endPt.x, y: endPt.y }, stageRef.current);
+        sendWithFeedback(e.clientX, e.clientY, 'input.move',
+          { x: endPt.x, y: endPt.y }, 'Move');
         return;
       }
-      showFeedback(e.clientX, e.clientY, 'Drag');
-      void sendControl('input.drag', {
+      sendWithFeedback(e.clientX, e.clientY, 'input.drag', {
         from_x: cur.startScreenX,
         from_y: cur.startScreenY,
         to_x: endPt.x,
         to_y: endPt.y,
         button: 'left',
-      }, stageRef.current);
+      }, 'Drag');
       return;
     }
 
     if (e.button === 2) {
-      showFeedback(e.clientX, e.clientY, 'Right Click');
-      void sendControl('input.right_click', { x: endPt.x, y: endPt.y }, stageRef.current);
+      sendWithFeedback(e.clientX, e.clientY, 'input.right_click',
+        { x: endPt.x, y: endPt.y }, 'Right Click');
       return;
     }
 
@@ -257,19 +288,19 @@ export default function LiveDesktopPanel() {
       const prev = lastTapRef.current;
       if (prev && now - prev.time < 320 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 28) {
         lastTapRef.current = null;
-        showFeedback(e.clientX, e.clientY, 'Double Tap');
-        void sendControl('input.double_click', { x: endPt.x, y: endPt.y }, stageRef.current);
+        sendWithFeedback(e.clientX, e.clientY, 'input.double_click',
+          { x: endPt.x, y: endPt.y }, 'Double Tap');
         return;
       }
       lastTapRef.current = { time: now, x: e.clientX, y: e.clientY };
-      showFeedback(e.clientX, e.clientY, 'Tap');
-      void sendControl('input.click', { x: endPt.x, y: endPt.y }, stageRef.current);
+      sendWithFeedback(e.clientX, e.clientY, 'input.click',
+        { x: endPt.x, y: endPt.y }, 'Tap');
       return;
     }
 
     const resolvedAction = action === 'touch.scroll' ? 'input.click' : action;
-    showFeedback(e.clientX, e.clientY, resolvedAction.replace('input.', ''));
-    void sendControl(resolvedAction, { x: endPt.x, y: endPt.y }, stageRef.current);
+    sendWithFeedback(e.clientX, e.clientY, resolvedAction,
+      { x: endPt.x, y: endPt.y }, resolvedAction.replace('input.', ''));
   }
 
   function handlePointerCancel(e: PointerEvent<HTMLImageElement>) {
@@ -298,7 +329,13 @@ export default function LiveDesktopPanel() {
     lastWheelRef.current = now;
     const pt = mapClientToScreen(e.clientX, e.clientY, imgRef.current);
     const amount = e.deltaY < 0 ? 3 : -3;
-    if (pt) void sendControl('input.scroll', { amount, x: pt.x, y: pt.y }, stageRef.current);
+    if (pt) {
+      void sendControl('input.scroll', { amount, x: pt.x, y: pt.y }, stageRef.current).then((outcome) => {
+        if (!outcome.accepted) {
+          showFeedback(e.clientX, e.clientY, `Refused: ${outcome.code ?? 'refused'}`, 'refused');
+        }
+      });
+    }
   }
 
   function handleStageKeyDown(e: KeyboardEvent<HTMLDivElement>) {
@@ -553,7 +590,9 @@ export default function LiveDesktopPanel() {
           position: 'relative',
           marginTop: '0.75rem',
           background: '#060b12',
-          border: overlayActive ? `${overlayThickness}px solid ${overlayColor}` : '1px solid rgba(148,163,184,0.2)',
+          border: overlayActive && overlayThickness
+            ? `${overlayThickness}px solid ${overlayColor}`
+            : '1px solid rgba(148,163,184,0.2)',
           boxShadow: overlayActive ? 'inset 0 0 18px rgba(34, 211, 238, 0.25)' : undefined,
           borderRadius: '10px',
           overflow: 'hidden',
@@ -612,6 +651,10 @@ export default function LiveDesktopPanel() {
             }}
             onError={() => {
               if (!live) return;
+              // Say why the picture stopped. A refusal (429, "the live view is
+              // already held") is invisible to an <img>, so ask the route and
+              // put its message in the status line before reconnecting.
+              void reportStreamRefusal();
               window.setTimeout(() => {
                 refreshStream('stream reconnect');
               }, 800);
@@ -647,14 +690,38 @@ export default function LiveDesktopPanel() {
               pointerEvents: 'none',
               padding: '2px 7px',
               borderRadius: '999px',
-              background: 'rgba(56, 189, 248, 0.85)',
-              color: '#06101b',
+              background: feedback.tone === 'refused' ? 'rgba(248, 113, 113, 0.95)' : 'rgba(56, 189, 248, 0.85)',
+              color: feedback.tone === 'refused' ? '#2b0606' : '#06101b',
               fontSize: '0.72rem',
               fontWeight: 700,
-              boxShadow: '0 0 0 6px rgba(56, 189, 248, 0.25)',
+              boxShadow: feedback.tone === 'refused'
+                ? '0 0 0 6px rgba(248, 113, 113, 0.3)'
+                : '0 0 0 6px rgba(56, 189, 248, 0.25)',
             }}
+            data-feedback-tone={feedback.tone}
           >
             {feedback.label}
+          </div>
+        )}
+        {controlRefusal && (
+          <div
+            role="status"
+            data-control-refusal={controlRefusal.code}
+            style={{
+              position: 'absolute',
+              left: 10,
+              bottom: 8,
+              zIndex: 5,
+              padding: '2px 8px',
+              borderRadius: '999px',
+              background: 'rgba(127, 29, 29, 0.92)',
+              border: '1px solid rgba(248, 113, 113, 0.8)',
+              color: '#fecaca',
+              fontSize: '0.7rem',
+              fontWeight: 700,
+            }}
+          >
+            Refused {controlRefusal.action}: {controlRefusal.code}
           </div>
         )}
       </div>

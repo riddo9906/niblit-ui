@@ -79,3 +79,25 @@ export function cloudUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return `${getCloudBaseUrl()}${normalized}`;
 }
+
+/**
+ * Market Cognition System base (…/mcs). The default is the local MCS desk on
+ * `127.0.0.1:8798`. A remote page (the phone mirror) reaches MCS through its own
+ * origin instead. An operator can override either with VITE_NIBLIT_MCS_URL — for
+ * example at a dev server that proxies the MCS routes, when a local MCS refuses
+ * the page's origin. `path` is the route below the base: mcsUrl('/view').
+ */
+export function getMcsBaseUrl(): string {
+  const override = (import.meta.env.VITE_NIBLIT_MCS_URL || '').trim();
+  if (override) return trimSlash(override);
+  // A remote page (the phone mirror) reaches MCS through its own origin. A
+  // loopback page uses the local service.
+  const proxy = proxyOrigin();
+  if (proxy) return `${trimSlash(proxy)}/mcs`;
+  return 'http://127.0.0.1:8798/mcs';
+}
+
+export function mcsUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${getMcsBaseUrl()}${normalized}`;
+}

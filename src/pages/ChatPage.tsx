@@ -21,7 +21,6 @@ import { cn } from '../lib/utils';
 import { StatusDot, statusKind } from '../components/ui/StatusDot';
 import { type ChatAttachment, indexAttachment, documentContext } from '../services/attachmentsApi';
 import { approveAgentTool, fetchAgentToolCatalog, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
-import DeskPetAvatar from '../components/DeskPetAvatar';
 import OllamaAgenticWorkspace from '../components/OllamaAgenticWorkspace';
 import ChatMarkdown from '../components/chat/ChatMarkdown';
 import ArtifactCard, { type ArtifactRef } from '../components/chat/ArtifactCard';
@@ -31,6 +30,8 @@ interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   text: string;
   ts: string;
+  /** The model id that the provider itself reported for this answer. Never guessed. */
+  model?: string | null;
   streaming?: boolean;
   attachments?: ChatAttachment[];
   toolTrace?: AgentToolTrace[];
@@ -64,6 +65,22 @@ function isStaleRefusalReply(message: ChatMessage): boolean {
   const primaryLine = (message.text || '').split('\n\nRetrieved sources:')[0].trim();
   return STALE_REFUSAL_PATTERN.test(primaryLine);
 }
+
+/** The id the answering provider reported, made short enough for the header. */
+function modelLabel(model: string | null | undefined): string {
+  if (!model) return 'no model · this reply did not come from a model';
+  const clean = model.trim().replace(/\.gguf$/i, '');
+  if (clean.length <= 34) return clean;
+  return `${clean.slice(0, 21)}…${clean.slice(-10)}`;
+}
+
+/** One calm mark per model family: the first letter of the reported id. */
+function modelGlyph(model: string | null | undefined): string {
+  const letter = /[a-z0-9]/i.exec(model ?? '');
+  return (letter?.[0] ?? '·').toUpperCase();
+}
+
+const TRANSCRIPT_KEY = 'niblit.chat.transcript.v1';
 
 const examples = [
   'status',
@@ -148,13 +165,44 @@ export default function ChatPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   useEffect(() => { if (searchParams.get('prompt')) setInput(searchParams.get('prompt') || ''); if (searchParams.get('mode') === 'inference') setChatMode('inference'); }, [searchParams]);
   useEffect(() => {
+    if (!messages.length) return;
+    try {
+      window.localStorage.setItem(TRANSCRIPT_KEY, JSON.stringify(
+        messages.map(({ streaming, ...rest }) => rest),
+      ));
+    } catch { /* a full storage quota must never break chat */ }
+  }, [messages]);
+
+  // Core's stored record is the source of truth for the transcript. The copy in
+  // localStorage is only a fallback, for when Core has nothing to show. An older
+  // turn has no model id and must read as "no model", never a guess.
+  useEffect(() => {
     const controller = new AbortController();
-    void fetch(apiUrl('/api/desktop/conversation'), { signal: controller.signal }).then(response => response.ok ? response.json() : null).then(payload => {
-      if (!controller.signal.aborted && Array.isArray(payload?.messages)) {
-        const restored: ChatMessage[] = payload.messages.filter((m: CloudChatMessage) => ['user', 'assistant'].includes(m.role)).map((m: CloudChatMessage, index: number) => ({ id: `restored-${index}`, role: m.role, text: responseText(m.content), ts: 'Earlier' }));
-        setMessages(current => current.length ? current : restored);
-      }
-    }).catch(() => undefined);
+    const localCopy = (): ChatMessage[] => {
+      try {
+        const raw = window.localStorage.getItem(TRANSCRIPT_KEY);
+        if (!raw) return [];
+        const saved = JSON.parse(raw) as ChatMessage[];
+        if (!Array.isArray(saved) || !saved.length) return [];
+        return saved.map(entry => ({ ...entry, streaming: false }));
+      } catch { return []; /* a saved transcript that cannot be read is ignored */ }
+    };
+    const apply = (restored: ChatMessage[]) => {
+      setMessages(current => current.length ? current : (restored.length ? restored : localCopy()));
+    };
+    void fetch(apiUrl('/api/desktop/conversation'), { signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(payload => {
+        if (controller.signal.aborted) return;
+        const restored: ChatMessage[] = (Array.isArray(payload?.messages) ? payload.messages : [])
+          .filter((m: CloudChatMessage) => ['user', 'assistant'].includes(m.role))
+          .map((m: CloudChatMessage & { model?: string }, index: number) => ({
+            id: `restored-${index}`, role: m.role, text: responseText(m.content), ts: 'Earlier',
+            model: typeof m.model === 'string' && m.model.trim() ? m.model.trim() : null,
+          }));
+        apply(restored);
+      })
+      .catch(() => { if (!controller.signal.aborted) apply([]); });
     return () => controller.abort();
   }, []);
 
@@ -279,7 +327,11 @@ export default function ChatPage() {
           message.id === assistantId ? { ...message, artifact } : message)),
         onDone: (info) => {
           const model = info.niblitModel;
-          setExecutedModel(info.model ?? model?.executed_model ?? null);
+          // The done frame carries the id the answering provider reported.
+          const answeredModel = info.model ?? model?.executed_model ?? null;
+          setMessages(current => current.map(message =>
+            message.id === assistantId ? { ...message, model: answeredModel } : message));
+          setExecutedModel(answeredModel);
           setExecutedMeta({
             requested: selectedModel || null,
             resolved: model?.resolved_model ?? info.model ?? null,
@@ -307,7 +359,12 @@ export default function ChatPage() {
     if (response.error) {
       setError(response.error);
     }
-    setExecutedModel(response.niblit_model?.generation_performed === false ? null : response.model || null);
+    const answeredModel = response.niblit_model?.generation_performed === false
+      ? null
+      : (response.model || response.niblit_model?.executed_model || null);
+    setExecutedModel(answeredModel);
+    setMessages(current => current.map(message =>
+      message.id === assistantId ? { ...message, model: answeredModel } : message));
     const citations = response.document_sources?.map(source => `${source.name}: pages ${source.pages_selected.join(', ')}`).join('; ');
     const cost = response.estimated_cost_usd;
     const usage = cost != null ? `\n\nAPI usage: ${response.usage?.input_tokens ?? '?'} input / ${response.usage?.output_tokens ?? '?'} output tokens (including reasoning). Estimated model charge: $${cost.toFixed(4)}.` : '';
@@ -346,6 +403,8 @@ export default function ChatPage() {
         updateAssistantText(assistantId, accumulated, true);
       }, signal, (meta) => {
         setExecutedModel(meta.executed_model ?? null);
+        setMessages(current => current.map(message =>
+          message.id === assistantId ? { ...message, model: meta.executed_model ?? null } : message));
         setExecutedMeta({
           requested: meta.requested_model ?? null,
           resolved: meta.resolved_model ?? null,
@@ -364,7 +423,10 @@ export default function ChatPage() {
       workspaceMode === 'coding' ? 'code' : 'chat');
     void fetchAgentToolCatalog().then(setAgentCatalog).catch(() => undefined);
     const model = result.niblit_model;
-    setExecutedModel(model?.executed_model ?? selectedModel);
+    const answeredModel = model?.executed_model ?? null;
+    setExecutedModel(answeredModel ?? selectedModel);
+    setMessages(current => current.map(message =>
+      message.id === assistantId ? { ...message, model: answeredModel } : message));
     setExecutedMeta({
       requested: model?.requested_model ?? selectedModel,
       resolved: model?.resolved_model ?? selectedModel,
@@ -489,7 +551,7 @@ export default function ChatPage() {
         setMessages((current) =>
           current.map((entry) =>
             entry.id === assistantId
-              ? { ...entry, text: message, streaming: false, role: 'system' }
+              ? { ...entry, text: message, streaming: false, role: 'system', model: null }
               : entry,
           ),
         );
@@ -550,13 +612,6 @@ export default function ChatPage() {
     };
   }) : [];
   const coreKind = statusKind(layerStatus.cognitive);
-  const pendingApprovals = messages.reduce(
-    (count, message) => count + (message.toolTrace?.filter(
-      trace => trace.status === 'authorization_required' && Boolean(trace.approval_id),
-    ).length ?? 0),
-    0,
-  );
-
   const niblitLabel = (nativeModelProfile?.display_name || 'Niblit — Unified Cognitive Assistant')
     + (nativeModelProfile?.base_model?.id && nativeModelProfile.base_model.id !== 'UNKNOWN' ? ` · ${nativeModelProfile.base_model.id}` : '')
     + (nativeModelProfile?.base_model?.gguf_metadata?.model?.architecture ? ` · ${nativeModelProfile.base_model.gguf_metadata.model.architecture}` : '')
@@ -743,7 +798,10 @@ export default function ChatPage() {
           <StatusDot kind={coreKind} label={layerStatus.cognitive} />
           <button type="button" className="chat-tool-btn" disabled={busy || !messages.length}
             title="Clear this view; stored conversation and knowledge remain available."
-            onClick={() => { setMessages([]); setError(''); }}>Clear view</button>
+            onClick={() => {
+              setMessages([]); setError('');
+              try { window.localStorage.removeItem(TRANSCRIPT_KEY); } catch { /* ignore */ }
+            }}>Clear view</button>
         </div>
       </header>
 
@@ -760,12 +818,6 @@ export default function ChatPage() {
           : busy && chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'Agent running · Core-governed tools…' : busy && selectedModel === 'niblit' ? 'Waiting for governed inference or generating…' : activity.label}</span>
         {activity.key !== 'idle' && <span className="runtime-strip__pulse" aria-hidden="true" />}
       </div>
-      <DeskPetAvatar
-        busy={busy}
-        pendingApprovals={pendingApprovals}
-        activeToolName={activeToolEvents[0]?.tool}
-        modelName={selectedModel}
-      />
 
       <div className={cn('chat-body', workspaceMode === 'coding' && 'chat-body--with-rail')}>
       <aside
@@ -873,8 +925,27 @@ export default function ChatPage() {
           messages.map((message) => (
             <article key={message.id} className={`chat-msg chat-msg--${message.role}`}>
               <header className="chat-msg__header">
-                <span className="chat-msg__role">
-                  {message.role === 'user' ? 'You' : message.role === 'system' ? 'System' : 'Niblit'}
+                {message.role === 'assistant' && (
+                  <span
+                    className={cn('chat-msg__avatar', message.streaming ? 'chat-msg__avatar--streaming' : 'chat-msg__avatar--idle')}
+                    aria-hidden="true"
+                  >
+                    {modelGlyph(message.model)}
+                  </span>
+                )}
+                <span
+                  className="chat-msg__role"
+                  title={message.role === 'assistant'
+                    ? message.model || 'This reply did not come from a model (status line, refusal or tool result).'
+                    : undefined}
+                >
+                  {message.role === 'user'
+                    ? 'You'
+                    : message.role === 'system'
+                      ? 'System'
+                      : message.model
+                        ? modelLabel(message.model)
+                        : message.streaming ? 'waiting for the model id…' : 'no model · not a model reply'}
                 </span>
                 {message.attachments?.map((file) => (
                   <span key={file.name} className="chat-msg__attachment" title={file.name}>

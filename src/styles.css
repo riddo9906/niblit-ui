@@ -539,10 +539,19 @@ a { color: inherit; text-decoration: none; }
 }
 
 /* --- App frame ---------------------------------------------------------------- */
+/* The shell owns the window height. It must not grow past the viewport, or the
+   whole document scrolls and a workspace that scrolls leaves the app shifted.
+   Long content scrolls inside `.workspace` instead. */
+/* html and body clip too: a decorated or absolutely placed child that reaches
+   past the shell must not give the document a scroll of its own. */
+html, body { height: 100%; overflow: hidden; }
+#root { height: 100%; }
 .app-shell {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
   background: var(--base-bg);
   color: var(--text);
   overflow: hidden;
@@ -1227,8 +1236,39 @@ a { color: inherit; text-decoration: none; }
   font-size: 9px;
 }
 .chat-msg--user .chat-msg__role { color: var(--text-dim); }
-.chat-msg--assistant .chat-msg__role { color: var(--info); }
+.chat-msg--assistant .chat-msg__role {
+  color: var(--info);
+  /* Model ids are shown exactly as reported: no case change, no shrinking. */
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 10px;
+}
 .chat-msg--system .chat-msg__role { color: var(--danger); }
+/* One calm round mark per model. Still when idle; a soft pulse only while a reply streams. */
+.chat-msg__avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 1px solid var(--border2);
+  border-radius: 50%;
+  background: var(--surface3);
+  color: var(--info);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+}
+.chat-msg__avatar--idle { opacity: 0.8; }
+.chat-msg__avatar--streaming { animation: chat-avatar-pulse 1.6s ease-in-out infinite; }
+@keyframes chat-avatar-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+  50% { box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-msg__avatar--streaming { animation: none; }
+}
 .chat-msg__attachment {
   font-family: var(--mono);
   color: var(--warning);

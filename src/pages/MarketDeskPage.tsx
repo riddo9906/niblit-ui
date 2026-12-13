@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiUrl } from '../config/api';
+import { apiUrl, cloudUrl } from '../config/api';
 import {
   marketApi,
   type CorrelationPayload,
@@ -40,10 +40,10 @@ export default function MarketDeskPage() {
 
   const refreshMt5AndMode = useCallback(async () => {
     try {
-      // Mode is read through Core, which forwards to Cloud with its own
-      // server-side token. The browser never holds that token.
+      // Mode comes from Cloud, the only broker executor. Readiness and mode
+      // are Cloud reads; the browser never holds the Cloud service token.
       const [mRes, aRes] = await Promise.all([
-        fetch(apiUrl('/api/trading/governed/mode')),
+        fetch(cloudUrl('/trading/governed/mode')),
         fetch(apiUrl('/market/account'), { signal: AbortSignal.timeout(15000) }),
       ]);
       if (mRes.ok) {

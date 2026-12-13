@@ -7,6 +7,11 @@ export default defineConfig(({ mode }) => {
   // 8080 is Freqtrade's UI and 8000 is not a Niblit service listener.
   const apiTarget = env.VITE_NIBLIT_API_URL || 'http://127.0.0.1:8801';
   const cloudTarget = env.VITE_NIBLIT_CLOUD_URL || 'http://127.0.0.1:8791';
+  // The proxy target is always the MCS service. VITE_NIBLIT_MCS_URL sets the
+  // client base (for example http://127.0.0.1:5180/mcs, so the page can ride
+  // this proxy past MCS CORS); it must not steer the target, or the proxy
+  // would call the dev server itself and serve HTML instead of JSON.
+  const mcsTarget = 'http://127.0.0.1:8798';
   // Extra Host headers to accept. Behind a private gateway the dev server
   // sees the gateway host and rejects it unless it is listed here. No machine
   // identity is committed: supply it via NIBLIT_UI_ALLOWED_HOSTS.
@@ -52,6 +57,11 @@ export default defineConfig(({ mode }) => {
         // Android mirror reaches it through this proxy; Cloud refuses a remote
         // caller without the service token, which the browser never holds.
         '/trading': { target: cloudTarget, changeOrigin: true },
+        // Market Cognition System reads. Only the two API paths are proxied:
+        // '/mcs' itself must stay the app route, and a dev client can send
+        // VITE_NIBLIT_MCS_URL=/mcs to reach these same-origin paths.
+        '/mcs/health': { target: mcsTarget, changeOrigin: true },
+        '/mcs/view': { target: mcsTarget, changeOrigin: true },
       },
     },
   };

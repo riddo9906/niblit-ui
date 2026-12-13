@@ -122,24 +122,40 @@ describe('Hybrid LiveDesktopPanel across routes', () => {
         active: true,
         target_type: 'window',
         bounds: { left: 120, top: 64, width: 1280, height: 720 },
+        live_endpoints: { frame: '/api/v1/live/frame', stream: '/api/v1/live/stream' },
+      },
+    });
+    // The app owns the values. Only what it sent is present.
+    expect(normalized).toEqual({
+      active: true,
+      target_type: 'window',
+      bounds: { left: 120, top: 64, width: 1280, height: 720 },
+      resolved_bounds: { x: 120, y: 64, w: 1280, h: 720 },
+      live_endpoints: { frame: '/api/v1/live/frame', stream: '/api/v1/live/stream' },
+    });
+    // No fabricated mode, thickness, colour, monitor, hwnd or verification.
+    expect(normalized!.mode).toBeUndefined();
+    expect(normalized!.thickness_px).toBeUndefined();
+    expect(normalized!.color_hex).toBeUndefined();
+    expect(normalized!.monitor).toBeUndefined();
+    expect(normalized!.hwnd).toBeUndefined();
+    expect(normalized!.verified).toBeUndefined();
+    expect(normalized!.resolved_target_type).toBeUndefined();
+
+    // A legacy list of endpoints is still accepted, without empty entries.
+    const legacy = normalizeOverlayState({
+      overlay_state: {
+        active: true,
         live_endpoints: ['/api/ndc/live/state', '', '/api/ndc/live/overlay'],
       },
     });
-    expect(normalized).toEqual({
-      active: true,
-      mode: 'pip',
-      target_type: 'window',
-      resolved_target_type: 'window',
-      monitor: 0,
-      hwnd: null,
-      thickness_px: 3,
-      color_hex: '#22d3ee',
-      keep_live_viewport_anchored: true,
-      resolved_bounds: { x: 120, y: 64, w: 1280, h: 720 },
-      live_endpoints: ['/api/ndc/live/state', '/api/ndc/live/overlay'],
-      updated_at: null,
-      verified: false,
-    });
+    expect(legacy!.live_endpoints).toEqual(['/api/ndc/live/state', '/api/ndc/live/overlay']);
+
+    // An unset rect is null, not a zero rect.
+    const unset = normalizeOverlayState({ overlay_state: { active: true } });
+    expect(unset!.resolved_bounds).toBeNull();
+    expect(unset!.bounds).toBeNull();
+
     expect(normalizeOverlayState({ active: 'yes' })).toBeNull();
   });
 

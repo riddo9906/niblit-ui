@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "node scripts/scoped-build.mjs --tauri",
+    "mock:mcs": "node tools/mcs-mock-server.mjs",
     "release:repackage": "node scripts/repackage-release.mjs",
     "release:stage": "node scripts/repackage-release.mjs --stage-only"
   },
