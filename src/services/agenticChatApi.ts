@@ -11,6 +11,12 @@ export interface AgentToolTrace {
   error?: string;
   note?: string;
   approval_id?: string;
+  approval_display?: {
+    command_id?: string;
+    command?: string;
+    cwd?: string;
+    timeout_seconds?: number;
+  };
   result?: unknown;
 }
 
@@ -30,6 +36,8 @@ export interface AgenticChatResponse {
     citations?: string[];
     issues?: string[];
   };
+  saved_memory?: { record_id?: string; kind?: string; label?: string; delete_hint?: string };
+  memory_record_id?: string;
   stopped?: string;
 }
 

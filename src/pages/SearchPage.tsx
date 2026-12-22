@@ -8,6 +8,7 @@ import {
   type SearchResult,
 } from '../services/searchApi';
 import { cn } from '../lib/utils';
+import { buildSourceNote } from '../lib/searchSourceNote';
 
 /**
  * Internet Search workspace.
@@ -132,6 +133,18 @@ export default function SearchPage() {
   }, [result, domainFilter]);
 
   const incomplete = result?.incomplete_stages ?? [];
+  const sourceNote = useMemo(
+    () => buildSourceNote(capabilities, capabilityError),
+    [capabilities, capabilityError],
+  );
+  const resultIsPartial = Boolean(
+    result &&
+      (result.status !== 'completed' ||
+        result.degraded ||
+        result.retrieval?.degraded ||
+        incomplete.length > 0),
+  );
+  const showSourceNote = Boolean(result) && (result!.results.length === 0 || resultIsPartial);
 
   return (
     <div className="search-workspace">
@@ -258,6 +271,12 @@ export default function SearchPage() {
                   <li key={`${stage.stage}-${index}`}><code>{stage.stage}</code> {stage.reason}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {showSourceNote && (
+            <div className="search-notice" role="status" data-testid="search-source-note">
+              {sourceNote}
             </div>
           )}
 

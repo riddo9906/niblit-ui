@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Niblit Ruffle player</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0e14; color: #d7dde7; font: 12px system-ui, sans-serif; }
+    #shell { display: flex; flex-direction: column; height: 100%; }
+    #notice { padding: 8px 12px; background: #141821; border-bottom: 1px solid #232936; font-size: 11px; line-height: 1.5; }
+    #notice button { margin-left: 8px; }
+    #player { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: auto; }
+    #player ruffle-player { width: 100%; height: 100%; }
+    .error { color: #d5a021; padding: 12px; }
+  </style>
+  <script>
+    // Ruffle configuration for online Flash games. This enables the emulator
+    // features that games commonly use: input/keys, full screen, networking
+    // within browser limits, script access and relative asset resolution.
+    // WebSocket socketProxy entries are intentionally empty: there is no local
+    // proxy server, and Niblit does not change any port.
+    window.RufflePlayer = window.RufflePlayer || {};
+    window.RufflePlayer.config = Object.assign({}, window.RufflePlayer.config || {}, {
+      autoplay: 'auto',
+      unmuteOverlay: 'hidden',
+      allowScriptAccess: true,
+      allowNetworking: 'all',
+      allowFullscreen: true,
+      letterbox: 'on',
+      scale: 'showAll',
+      quality: 'high',
+      openUrlMode: 'allow',
+      upgradeToHttps: true,
+      compatibilityRules: true,
+      favorFlash: true,
+      splashScreen: false,
+      showSwfDownload: false,
+      contextMenu: 'on',
+      maxExecutionDuration: 30,
+      logLevel: 'error'
+    });
+  </script>
+</head>
+<body>
+  <div id="shell">
+    <div id="notice">
+      <strong>Ruffle</strong> runs Flash content with WebAssembly. Standalone SWF files and many ActionScript 2/3 games work.
+      Online games that need a remote game server (for example Wartune login) may not work because Ruffle does not fully emulate
+      server networking. DRM-protected content does not work. This player is bundled locally and runs offline.
+      <button type="button" id="close">Close Ruffle</button>
+    </div>
+    <div id="player"></div>
+  </div>
+  <script src="./ruffle.js"></script>
+  <script>
+    (function () {
+      var container = document.getElementById('player');
+      var url = window.__NIBLIT_SWF_URL__ || '';
+      if (!url) {
+        try {
+          var params = new URLSearchParams(window.location.search);
+          url = params.get('url') || '';
+        } catch (e) { url = ''; }
+      }
+      if (!url) {
+        container.innerHTML = '<div class="error">No SWF URL was provided.</div>';
+        return;
+      }
+      function baseOf(target) {
+        try {
+          var parsed = new URL(target, window.location.href);
+          var text = parsed.href;
+          return text.substring(0, text.lastIndexOf('/') + 1);
+        } catch (e) { return null; }
+      }
+      function decodeBase64(text) {
+        var raw = atob(text);
+        var bytes = new Uint8Array(raw.length);
+        for (var i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+        return bytes;
+      }
+      function start(source) {
+        try {
+          var player = document.createElement('ruffle-player');
+          player.setAttribute('src', source);
+          player.setAttribute('autoplay', 'true');
+          var base = baseOf(url);
+          if (base) player.setAttribute('base', base);
+          container.appendChild(player);
+        } catch (error) {
+          container.innerHTML = '<div class="error">Ruffle could not start: ' + String(error) + '</div>';
+        }
+      }
+      try {
+        // If Rust downloaded the SWF (non-CORS host), build a same-origin Blob
+        // URL so Ruffle does not hit a cross-origin fetch error.
+        if (window.__NIBLIT_SWF_B64__) {
+          var bytes = decodeBase64(window.__NIBLIT_SWF_B64__);
+          var blob = new Blob([bytes], { type: 'application/x-shockwave-flash' });
+          start(URL.createObjectURL(blob));
+        } else {
+          start(url);
+        }
+      } catch (error) {
+        container.innerHTML = '<div class="error">Ruffle could not start: ' + String(error) + '</div>';
+      }
+      document.getElementById('close').addEventListener('click', function () {
+        try { window.close(); } catch (e) {}
+      });
+    })();
+  </script>
+</body>
+</html>

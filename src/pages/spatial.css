@@ -1,0 +1,208 @@
+/* Phase 0 spatial floor plan. Scoped to .spatial-page; it changes no shell rule. */
+
+.spatial-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 16px;
+  align-items: start;
+  font-size: 12px;
+}
+
+.spatial-page--loading { display: block; color: var(--text-dim); }
+
+.spatial-main { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+
+.spatial-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.spatial-title { margin: 0 0 4px; font-size: 15px; letter-spacing: -0.01em; color: #fff; }
+.spatial-sub { margin: 0; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.spatial-actions { display: flex; gap: 8px; }
+
+.spatial-btn {
+  padding: 7px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface3, #151517);
+  border: 1px solid var(--border2, #3f3f46);
+  border-radius: 7px;
+  cursor: pointer;
+}
+.spatial-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); }
+.spatial-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.spatial-btn--primary {
+  width: 100%;
+  color: #fff;
+  background: var(--primary, #3b82f6);
+  border-color: var(--primary, #3b82f6);
+}
+
+.spatial-stage {
+  padding: 8px;
+  background: #0a0c10;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.spatial-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 62vh;
+  background: #080a0d;
+  border-radius: 8px;
+}
+
+.spatial-grid-line { stroke: rgba(148, 163, 184, 0.09); stroke-width: 0.5; }
+
+.spatial-footprint { stroke-width: 1; }
+.spatial-footprint--shell { fill: none; stroke: rgba(148, 163, 184, 0.35); stroke-dasharray: 4 4; }
+.spatial-footprint--content { fill: rgba(59, 130, 246, 0.1); stroke: rgba(59, 130, 246, 0.85); }
+.spatial-footprint--rail { fill: rgba(167, 139, 250, 0.12); stroke: rgba(167, 139, 250, 0.8); }
+.spatial-footprint--panel { fill: rgba(16, 185, 129, 0.1); stroke: rgba(16, 185, 129, 0.75); }
+.spatial-footprint--tab { fill: rgba(245, 158, 11, 0.16); stroke: rgba(245, 158, 11, 0.85); }
+.spatial-footprint--chrome { fill: rgba(148, 163, 184, 0.06); stroke: rgba(148, 163, 184, 0.4); }
+
+.spatial-label {
+  fill: rgba(226, 232, 240, 0.75);
+  font-size: 0.3px;
+  font-family: var(--mono, monospace);
+  pointer-events: none;
+}
+.spatial-label--strong { fill: #fbbf24; font-size: 0.26px; }
+
+.spatial-door { fill: rgba(251, 191, 36, 0.55); stroke: none; }
+
+.spatial-terminal rect { fill: rgba(251, 191, 36, 0.18); stroke: #fbbf24; stroke-width: 1.2; }
+
+.spatial-player circle { fill: rgba(56, 189, 248, 0.35); stroke: #38bdf8; stroke-width: 1.4; }
+.spatial-player .spatial-player__core { fill: #e0f2fe; stroke: none; }
+
+.spatial-hint { min-height: 18px; font-size: 11px; color: var(--text-dim); }
+.spatial-hint--ready { color: #fbbf24; }
+
+.spatial-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
+.spatial-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.spatial-table caption {
+  padding: 8px 10px;
+  text-align: left;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim2);
+}
+.spatial-table th,
+.spatial-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.spatial-table thead th { color: var(--text-dim); font-weight: 600; }
+.spatial-table tbody th { font-weight: 600; color: var(--text); }
+
+.spatial-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+.spatial-parity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface2, #111113);
+  font-size: 11px;
+}
+.spatial-parity strong { font-size: 12px; }
+.spatial-parity--ok strong { color: #34d399; }
+.spatial-parity--bad strong { color: #f87171; }
+.spatial-parity ul { margin: 4px 0 0; padding-left: 16px; color: #fca5a5; }
+
+.spatial-console {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--surface2, #111113);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.spatial-console__head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+.spatial-console__status { color: #34d399; }
+.spatial-console__status--idle { color: var(--text-dim2); }
+.spatial-console__commands { display: flex; flex-wrap: wrap; gap: 6px; }
+.spatial-cmd {
+  padding: 5px 9px;
+  font-family: var(--mono, monospace);
+  font-size: 10px;
+  color: var(--text-dim);
+  background: transparent;
+  border: 1px solid var(--border2);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.spatial-cmd--active { color: #fff; border-color: var(--primary, #3b82f6); background: rgba(59, 130, 246, 0.18); }
+.spatial-cmd:disabled { opacity: 0.5; cursor: not-allowed; }
+.spatial-console__route { margin: 0; font-family: var(--mono, monospace); font-size: 10px; color: var(--text-dim); word-break: break-all; }
+.spatial-console__notice { margin: 0; font-size: 11px; color: #fbbf24; }
+.spatial-console__empty { margin: 0; font-size: 11px; color: var(--text-dim2); line-height: 1.5; }
+.spatial-console__output { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.spatial-console__line {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+  min-width: 0;
+}
+.spatial-console__line > span:last-child { word-break: break-all; }
+.spatial-console__key {
+  flex: 0 0 62px;
+  color: var(--text-dim2);
+  text-transform: uppercase;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  padding-top: 2px;
+}
+.spatial-console__ok { color: #34d399; }
+.spatial-console__bad { color: #f87171; }
+.spatial-console__body {
+  margin: 4px 0 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--mono, monospace);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--code-text);
+  background: var(--code-bg);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.spatial-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-dim);
+}
+
+@media (max-width: 1200px) {
+  .spatial-page { grid-template-columns: 1fr; }
+}

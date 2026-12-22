@@ -1,12 +1,19 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{ipc::Channel, Emitter, Manager};
+
+mod stream_decode;
+
+/// Local endpoints the desktop may stream from: Ollama, llama.cpp and
+/// Cloud's OpenAI-compatible proxy. Nothing outside loopback is reachable.
+const ALLOWED_MODEL_PORTS: [u16; 12] =
+    [8766, 8767, 8768, 8769, 8770, 8771, 8773, 8774, 8775, 8791, 11434, 11435];
 
 mod browser;
 
@@ -89,6 +96,8 @@ pub struct ModelEndpointStatus {
     pub reachable: bool,
     pub models: Vec<String>,
     pub loaded_models: Vec<String>,
+    /// Why the listing failed, in plain words. Empty when it worked.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +134,8 @@ pub struct OllamaChatStreamRequest {
     pub model: String,
     pub keep_alive: Option<Value>,
     pub num_ctx: Option<u32>,
+    /// Ollama only: 0 forces the CPU, which is the last fallback when the GPU is full.
+    pub num_gpu: Option<i32>,
     pub temperature: Option<f32>,
     pub format: Option<Value>,
     pub messages: Vec<Value>,
@@ -150,6 +161,25 @@ pub struct LocalModelStatus {
 fn tcp_reachable(port: u16) -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&address, Duration::from_millis(350)).is_ok()
+}
+
+/// The bearer token a local llama.cpp server expects. It lives in Core's
+/// runtime folder. A missing or empty file means no header is sent, so Ollama
+/// (which does not need one) keeps working.
+fn local_model_key() -> Option<String> {
+    const KEY_PATHS: [&str; 2] = [
+        r"D:\NiblitAIOS\repositories\Niblit\runtime\client-portal\gguf-api-key",
+        r"D:\NiblitAIOS\runtime\client-portal\gguf-api-key",
+    ];
+    for candidate in KEY_PATHS {
+        if let Ok(raw) = std::fs::read_to_string(candidate) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn loopback_json(port: u16, path: &str) -> Option<Value> {
@@ -217,6 +247,46 @@ fn array_values(value: Option<&Value>, field: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Says why a model listing failed, in plain words: no listener, an HTTP error,
+/// or a slow answer. Used only when the listing itself returned nothing.
+fn probe_failure_reason(port: u16, path: &str) -> String {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(800)) {
+        Ok(stream) => stream,
+        Err(error) => return format!("Could not connect to 127.0.0.1:{port}: {error}"),
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return format!("Could not send a request to 127.0.0.1:{port} for {path}.");
+    }
+    let mut first = Vec::new();
+    let mut byte = [0u8; 1];
+    while first.len() < 256 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                first.push(byte[0]);
+                if first.len() >= 2 && &first[first.len() - 2..] == b"\r\n" {
+                    break;
+                }
+            }
+            Err(error) => {
+                return format!("127.0.0.1:{port} did not answer {path}: {error}");
+            }
+        }
+    }
+    let status_line = String::from_utf8_lossy(&first).trim().to_string();
+    let status = status_line.split_whitespace().nth(1).unwrap_or("").to_string();
+    if status.is_empty() {
+        return format!("127.0.0.1:{port} answered {path} without an HTTP status.");
+    }
+    format!("{path} on 127.0.0.1:{port} answered HTTP {status}.")
+}
+
 fn endpoint_status(
     service: &str,
     port: u16,
@@ -226,6 +296,11 @@ fn endpoint_status(
     loaded_path: Option<&str>,
 ) -> ModelEndpointStatus {
     let listed = loopback_json(port, list_path);
+    let detail = if listed.is_none() {
+        probe_failure_reason(port, list_path)
+    } else {
+        String::new()
+    };
     let models = array_values(listed.as_ref().and_then(|value| value.get(list_key)), model_key);
     let loaded_models = loaded_path
         .and_then(|path| loopback_json(port, path))
@@ -237,6 +312,7 @@ fn endpoint_status(
         reachable: listed.is_some(),
         models,
         loaded_models,
+        detail,
     }
 }
 
@@ -717,6 +793,28 @@ mod console_commands {
         .map_err(|_| "Ollama model listing task failed".to_string())
     }
 
+    /// List the models a local OpenAI-compatible endpoint serves (`/v1/models`).
+    /// Used by the llama.cpp instances, so the UI shows the models that are
+    /// actually loaded instead of a fixed list.
+    #[tauri::command]
+    pub async fn list_openai_models(port: u16) -> Result<ModelEndpointStatus, String> {
+        if !ALLOWED_MODEL_PORTS.contains(&port) {
+            return Err(format!("Port {port} is not an allowed local model endpoint"));
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            endpoint_status(
+                &format!("Local llama.cpp {port}"),
+                port,
+                "/v1/models",
+                "data",
+                "id",
+                None,
+            )
+        })
+        .await
+        .map_err(|_| "Model listing task failed".to_string())
+    }
+
     #[tauri::command]
     pub async fn measure_skill_mirror_parity() -> Result<SkillMirrorParityResult, String> {
         tauri::async_runtime::spawn_blocking(measure_skill_mirror_parity_blocking)
@@ -807,20 +905,26 @@ mod console_commands {
         Ok(result)
     }
 
+    /// Stream one chat completion from a local model endpoint.
+    ///
+    /// Frames are emitted as their bytes arrive. The previous version buffered
+    /// the whole response first, so a long task hit the socket read timeout and
+    /// the user lost the whole answer. The timeout is now per read, not per
+    /// answer, and finished tokens are never thrown away.
     #[tauri::command]
     pub async fn ollama_chat_stream(
         req: OllamaChatStreamRequest,
         on_chunk: Channel<OllamaStreamChunk>,
     ) -> Result<(), String> {
         let parsed = url::Url::parse(req.endpoint.trim())
-            .map_err(|_| "Invalid Ollama endpoint URL".to_string())?;
-        let host = parsed.host_str().unwrap_or("");
-        if parsed.scheme() != "http" || !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-            return Err("Only loopback http://127.0.0.1 or localhost Ollama endpoints are permitted".to_string());
+            .map_err(|_| "Invalid model endpoint URL".to_string())?;
+        let host = parsed.host_str().unwrap_or("").to_string();
+        if parsed.scheme() != "http" || !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+            return Err("Only loopback http://127.0.0.1 or localhost model endpoints are permitted".to_string());
         }
         let port = parsed.port().unwrap_or(11435);
-        if !matches!(port, 11434 | 11435) {
-            return Err("Ollama chat streaming is restricted to loopback ports 11434 and 11435".to_string());
+        if !ALLOWED_MODEL_PORTS.contains(&port) {
+            return Err(format!("Model streaming is restricted to local ports {ALLOWED_MODEL_PORTS:?}"));
         }
         if req.model.trim().is_empty() {
             return Err("Model identifier is required".to_string());
@@ -838,178 +942,214 @@ mod console_commands {
             }
         }
 
-        let host = host.to_string();
+        let openai = stream_decode::is_openai_endpoint(&req.endpoint);
         tauri::async_runtime::spawn_blocking(move || {
-        let mut options = serde_json::Map::new();
-        if let Some(num_ctx) = req.num_ctx {
-            options.insert("num_ctx".to_string(), Value::from(num_ctx));
-        }
-        if let Some(temp) = req.temperature {
-            options.insert("temperature".to_string(), Value::from(temp));
-        }
-
-        let mut body = serde_json::Map::new();
-        body.insert("model".to_string(), Value::from(req.model.trim()));
-        body.insert("messages".to_string(), Value::from(req.messages));
-        body.insert("stream".to_string(), Value::from(true));
-        if !options.is_empty() {
-            body.insert("options".to_string(), Value::Object(options));
-        }
-        if let Some(keep_alive) = req.keep_alive {
-            if !keep_alive.is_null() {
-                body.insert("keep_alive".to_string(), keep_alive);
+            let mut body = serde_json::Map::new();
+            body.insert("model".to_string(), Value::from(req.model.trim()));
+            body.insert("messages".to_string(), Value::from(req.messages.clone()));
+            body.insert("stream".to_string(), Value::from(true));
+            if let Some(temp) = req.temperature {
+                body.insert("temperature".to_string(), Value::from(temp));
             }
-        }
-        if let Some(format) = req.format {
-            if !format.is_null() {
-                body.insert("format".to_string(), format);
-            }
-        }
-        if let Some(tools) = req.tools {
-            if !tools.is_empty() {
-                body.insert("tools".to_string(), Value::from(tools));
-            }
-        }
-
-        let payload_bytes = serde_json::to_vec(&Value::Object(body))
-            .map_err(|_| "Could not serialize Ollama chat request".to_string())?;
-        let ip = if host == "::1" {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-        } else {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        };
-        let addr = SocketAddr::new(ip, port);
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|_| format!("Ollama endpoint on 127.0.0.1:{port} is unreachable"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-
-        let host_header = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let mut http_req = format!(
-            "POST /api/chat HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            payload_bytes.len()
-        );
-        if let Some(instance) = &req.desktop_instance {
-            if !instance.trim().is_empty() {
-                http_req.push_str(&format!("X-Niblit-Desktop-Instance: {}\r\n", instance.trim()));
-            }
-        }
-        http_req.push_str("\r\n");
-
-        stream
-            .write_all(http_req.as_bytes())
-            .and_then(|_| stream.write_all(&payload_bytes))
-            .map_err(|_| "Failed to send request to Ollama endpoint".to_string())?;
-
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|_| "Failed reading stream from Ollama endpoint".to_string())?;
-
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "Malformed HTTP response from Ollama".to_string())?;
-        let headers_str = String::from_utf8_lossy(&raw[..header_end]);
-        let status_code = headers_str
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .unwrap_or(502);
-        let body_bytes = &raw[header_end + 4..];
-        let decoded_body = if headers_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-            decode_http_chunked(body_bytes)?
-        } else {
-            body_bytes.to_vec()
-        };
-
-        if status_code >= 400 {
-            let err_msg = String::from_utf8_lossy(&decoded_body).trim().to_string();
-            return Err(if err_msg.is_empty() {
-                format!("Ollama returned HTTP {status_code}")
+            if openai {
+                body.insert(
+                    "stream_options".to_string(),
+                    Value::from(serde_json::json!({ "include_usage": false })),
+                );
             } else {
-                format!("Ollama HTTP {status_code}: {}", err_msg.chars().take(400).collect::<String>())
-            });
-        }
-
-        let text = String::from_utf8_lossy(&decoded_body);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+                let mut options = serde_json::Map::new();
+                if let Some(num_ctx) = req.num_ctx {
+                    options.insert("num_ctx".to_string(), Value::from(num_ctx));
+                }
+                if let Some(num_gpu) = req.num_gpu {
+                    options.insert("num_gpu".to_string(), Value::from(num_gpu));
+                }
+                if let Some(temp) = req.temperature {
+                    options.insert("temperature".to_string(), Value::from(temp));
+                }
+                if !options.is_empty() {
+                    body.insert("options".to_string(), Value::Object(options));
+                }
+                if let Some(keep_alive) = req.keep_alive.clone() {
+                    if !keep_alive.is_null() {
+                        body.insert("keep_alive".to_string(), keep_alive);
+                    }
+                }
+                if let Some(format) = req.format.clone() {
+                    if !format.is_null() {
+                        body.insert("format".to_string(), format);
+                    }
+                }
             }
-            if let Ok(frame) = serde_json::from_str::<Value>(trimmed) {
-                let thinking_delta = frame
-                    .get("message")
-                    .and_then(|m| m.get("thinking"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let content_delta = frame
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let tool_calls = frame
-                    .get("message")
-                    .and_then(|m| m.get("tool_calls"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let done = frame.get("done").and_then(Value::as_bool).unwrap_or(false);
-                let frame_err = frame.get("error").and_then(Value::as_str).map(str::to_owned);
-                let _ = on_chunk.send(OllamaStreamChunk {
-                    session_id: req.session_id.clone(),
-                    thinking_delta,
-                    content_delta,
-                    tool_calls,
-                    done,
-                    model: req.model.clone(),
-                    endpoint: req.endpoint.clone(),
-                    error: frame_err,
+            if let Some(tools) = req.tools.clone() {
+                if !tools.is_empty() {
+                    body.insert("tools".to_string(), Value::from(tools));
+                }
+            }
+
+            let payload_bytes = serde_json::to_vec(&Value::Object(body))
+                .map_err(|_| "Could not serialize the model chat request".to_string())?;
+            let ip = if host == "::1" {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            };
+            let addr = SocketAddr::new(ip, port);
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                .map_err(|_| format!("Model endpoint on 127.0.0.1:{port} is unreachable"))?;
+            // Per read, not per answer: a cold model may take a while to load.
+            stream.set_read_timeout(Some(Duration::from_secs(180))).ok();
+            stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+
+            let path = if openai { "/v1/chat/completions" } else { "/api/chat" };
+            let host_header = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            let mut http_req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n",
+                payload_bytes.len()
+            );
+            if let Some(instance) = &req.desktop_instance {
+                if !instance.trim().is_empty() {
+                    http_req.push_str(&format!("X-Niblit-Desktop-Instance: {}\r\n", instance.trim()));
+                }
+            }
+            // llama.cpp instances are started with an api-key file, so the
+            // request must carry it. Ollama ignores the header.
+            if let Some(key) = local_model_key() {
+                http_req.push_str(&format!("Authorization: Bearer {key}\r\n"));
+            }
+            http_req.push_str("\r\n");
+
+            stream
+                .write_all(http_req.as_bytes())
+                .and_then(|_| stream.write_all(&payload_bytes))
+                .map_err(|_| "Failed to send the request to the model endpoint".to_string())?;
+
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader
+                .read_line(&mut status_line)
+                .map_err(|_| "No response line from the model endpoint".to_string())?;
+            let status_code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(502);
+
+            let mut chunked = false;
+            loop {
+                let mut header = String::new();
+                let read = reader
+                    .read_line(&mut header)
+                    .map_err(|_| "Malformed HTTP headers from the model endpoint".to_string())?;
+                if read == 0 || header == "\r\n" || header == "\n" {
+                    break;
+                }
+                if header.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                    chunked = true;
+                }
+            }
+
+            if status_code >= 400 {
+                let mut rest = Vec::new();
+                let _ = reader.read_to_end(&mut rest);
+                let message = String::from_utf8_lossy(&rest).trim().to_string();
+                return Err(if message.is_empty() {
+                    format!("Model endpoint returned HTTP {status_code}")
+                } else {
+                    format!("Model endpoint HTTP {status_code}: {}", message.chars().take(400).collect::<String>())
                 });
             }
-        }
-        Ok(())
+
+            let mut chunked_decoder = stream_decode::ChunkedBodyDecoder::new();
+            let mut line_decoder = stream_decode::LineDecoder::new();
+            let mut saw_done = false;
+            let mut buf = [0u8; 8192];
+
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let body = if chunked {
+                            chunked_decoder.push(&buf[..n])
+                        } else {
+                            buf[..n].to_vec()
+                        };
+                        if chunked && body.is_empty() && chunked_decoder.finished() {
+                            break;
+                        }
+                        if body.is_empty() {
+                            continue;
+                        }
+                        for line in line_decoder.push(&body) {
+                            let trimmed = line.trim();
+                            if trimmed == "data: [DONE]" || trimmed == "[DONE]" {
+                                saw_done = true;
+                                continue;
+                            }
+                            let Some(frame) = stream_decode::parse_frame(trimmed, openai) else {
+                                continue;
+                            };
+                            let frame_done = frame.done;
+                            let _ = on_chunk.send(OllamaStreamChunk {
+                                session_id: req.session_id.clone(),
+                                thinking_delta: frame.thinking,
+                                content_delta: frame.content,
+                                tool_calls: frame.tool_calls,
+                                done: frame_done,
+                                model: req.model.clone(),
+                                endpoint: req.endpoint.clone(),
+                                error: frame.error,
+                            });
+                            if frame_done {
+                                saw_done = true;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let message = if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) {
+                            format!("The model endpoint on 127.0.0.1:{port} sent nothing for 180 seconds, so the stream stopped. Tokens already received were kept.")
+                        } else {
+                            format!("Failed reading the model stream from 127.0.0.1:{port}: {err}")
+                        };
+                        let _ = on_chunk.send(OllamaStreamChunk {
+                            session_id: req.session_id.clone(),
+                            thinking_delta: String::new(),
+                            content_delta: String::new(),
+                            tool_calls: Vec::new(),
+                            done: true,
+                            model: req.model.clone(),
+                            endpoint: req.endpoint.clone(),
+                            error: Some(message.clone()),
+                        });
+                        return Err(message);
+                    }
+                }
+            }
+
+            if !saw_done {
+                let _ = on_chunk.send(OllamaStreamChunk {
+                    session_id: req.session_id.clone(),
+                    thinking_delta: String::new(),
+                    content_delta: String::new(),
+                    tool_calls: Vec::new(),
+                    done: true,
+                    model: req.model.clone(),
+                    endpoint: req.endpoint.clone(),
+                    error: None,
+                });
+            }
+            Ok(())
         })
         .await
-        .map_err(|_| "Ollama streaming task failed".to_string())?
+        .map_err(|_| "Model streaming task failed".to_string())?
     }
-}
-
-fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while idx < data.len() {
-        let line_end = data[idx..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "Invalid chunked framing".to_string())?;
-        let size_str = std::str::from_utf8(&data[idx..idx + line_end])
-            .map_err(|_| "Invalid chunk size encoding".to_string())?
-            .split(';')
-            .next()
-            .unwrap_or("0")
-            .trim();
-        let chunk_size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| "Invalid hexadecimal chunk size".to_string())?;
-        idx += line_end + 2;
-        if chunk_size == 0 {
-            break;
-        }
-        if idx + chunk_size > data.len() {
-            return Err("Truncated chunk payload".to_string());
-        }
-        out.extend_from_slice(&data[idx..idx + chunk_size]);
-        idx += chunk_size + 2;
-    }
-    Ok(out)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1052,6 +1192,7 @@ pub fn run() {
             console_commands::run_bountyforge_doctor,
             console_commands::run_bountyforge_doctor_stream,
             console_commands::list_ollama_models,
+            console_commands::list_openai_models,
             console_commands::measure_skill_mirror_parity,
             console_commands::ollama_chat_stream,
             // Embedded browser views for the Browser workspace (child WebView2).
@@ -1069,7 +1210,22 @@ pub fn run() {
             browser::browser_zoom,
             browser::browser_inspect,
             browser::browser_state,
-            browser::browser_list
+            browser::browser_list,
+            browser::browser_configure,
+            browser::browser_execute_action,
+            browser::browser_fill_credentials,
+            browser::browser_adblock_stats,
+            browser::browser_reset_adblock_count,
+            browser::browser_profile_info,
+            browser::browser_clear_data,
+            browser::browser_open_ruffle,
+            browser::browser_close_ruffle,
+            browser::browser_set_fullscreen,
+            browser::browser_state_load,
+            browser::browser_state_save,
+            browser::browser_get_scroll,
+            browser::browser_restore_scroll,
+            browser::browser_capture_screenshot
         ])
         .run(tauri::generate_context!())
         .expect("error while running Niblit desktop shell");

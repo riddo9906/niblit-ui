@@ -17,6 +17,15 @@ import { cn } from '../lib/utils';
 
 type StepState = 'ok' | 'warn' | 'error' | 'running';
 
+function isTransientProbeError(exc: unknown): boolean {
+  const detail = exc instanceof Error ? exc.message : String(exc);
+  return /timed?\s*out|timeout|abort|failed to fetch|networkerror|HTTP 503|HTTP 504/i.test(detail);
+}
+
+function probeFailureState(exc: unknown): StepState {
+  return isTransientProbeError(exc) ? 'warn' : 'error';
+}
+
 interface BootStep {
   id: string;
   label: string;
@@ -70,7 +79,7 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
       collected.push({
         id: 'core',
         label: 'Cognitive core',
-        state: 'error',
+        state: probeFailureState(exc),
         detail: exc instanceof Error ? exc.message : String(exc),
       });
     }
@@ -88,7 +97,7 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
         detail: `${mounted}/${entries.length} routers mounted`,
       });
     } catch (exc) {
-      collected.push({ id: 'routers', label: 'Control plane', state: 'error', detail: exc instanceof Error ? exc.message : String(exc) });
+      collected.push({ id: 'routers', label: 'Control plane', state: probeFailureState(exc), detail: exc instanceof Error ? exc.message : String(exc) });
     }
 
     let services: ServiceStatus | null = null;
@@ -101,7 +110,7 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
         detail: `${services.healthy} healthy · ${services.listening} listening · ${services.offline} offline`,
       });
     } catch (exc) {
-      collected.push({ id: 'services', label: 'Services', state: 'error', detail: exc instanceof Error ? exc.message : String(exc) });
+      collected.push({ id: 'services', label: 'Services', state: probeFailureState(exc), detail: exc instanceof Error ? exc.message : String(exc) });
     }
 
     try {
@@ -114,7 +123,7 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
         detail: `${models.models.length} models registered · ${loaded}`,
       });
     } catch (exc) {
-      collected.push({ id: 'models', label: 'Model registry', state: 'error', detail: exc instanceof Error ? exc.message : String(exc) });
+      collected.push({ id: 'models', label: 'Model registry', state: probeFailureState(exc), detail: exc instanceof Error ? exc.message : String(exc) });
     }
 
     try {
@@ -131,7 +140,7 @@ export default function BootScreen({ onDone }: { onDone: () => void }) {
       collected.push({
         id: 'reconnect',
         label: 'Runtime reconnect',
-        state: 'error',
+        state: probeFailureState(exc),
         detail: exc instanceof Error ? exc.message : String(exc),
       });
     }

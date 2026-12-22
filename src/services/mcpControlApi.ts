@@ -239,7 +239,7 @@ export const mcpControlApi = {
   }),
   taskControl: (
     taskId: string,
-    action: 'authorize' | 'approve' | 'run' | 'resume' | 'pause' | 'cancel' | 'recover',
+    action: 'authorize' | 'approve' | 'run' | 'resume' | 'pause' | 'cancel' | 'recover' | 'expire',
     step?: number,
     signature?: TaskControlSignature,
   ) => request<TaskControlResult>(`/api/tasks/${encodeURIComponent(taskId)}/control`, {

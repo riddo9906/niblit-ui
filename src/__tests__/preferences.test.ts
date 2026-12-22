@@ -15,4 +15,9 @@ describe('desktop preferences', () => {
     expect(result.temperature).toBe(0);
     expect(result.eventLimit).toBe(200);
   });
+  it('keeps Developer Mode an opt-in presentation preference', () => {
+    expect(normalizePreferences({}).developerMode).toBe(false);
+    expect(normalizePreferences({ developerMode: true }).developerMode).toBe(true);
+    expect(normalizePreferences({ developerMode: 'yes' as unknown as boolean }).developerMode).toBe(false);
+  });
 });

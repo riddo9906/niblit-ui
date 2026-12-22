@@ -154,7 +154,7 @@ export default function McpControlPanel() {
 
   const handleTaskControl = async (
     task: McpAgentTask,
-    action: 'authorize' | 'approve' | 'run' | 'resume' | 'cancel',
+    action: 'authorize' | 'approve' | 'run' | 'resume' | 'cancel' | 'expire',
     stepIndex?: number,
   ) => {
     const labels = {
@@ -163,6 +163,7 @@ export default function McpControlPanel() {
       run: 'Run the approved task through Core governance',
       resume: 'Resume the checkpointed task',
       cancel: 'Cancel this task',
+      expire: 'Expire this stale planned task',
     };
     const detail = `${labels[action]}? Task ${task.id}; ${task.steps.length} step(s)${stepIndex === undefined ? '' : `; step ${stepIndex}`}. Core records a one-time digest-bound approval where required.`;
     if (!window.confirm(detail)) return;
@@ -401,9 +402,14 @@ export default function McpControlPanel() {
             </div>
             <div className="ops-row__actions">
               {task.state === 'PLANNED' && (
-                <button type="button" className="ops-btn ops-btn--small" onClick={() => void handleTaskControl(task, 'authorize')}>
-                  Authorize plan
-                </button>
+                <>
+                  <button type="button" className="ops-btn ops-btn--small" onClick={() => void handleTaskControl(task, 'authorize')}>
+                    Authorize plan
+                  </button>
+                  <button type="button" className="ops-btn ops-btn--small" onClick={() => void handleTaskControl(task, 'expire')}>
+                    Expire plan
+                  </button>
+                </>
               )}
               {task.state === 'AUTHORIZED' && (
                 <button type="button" className="ops-btn ops-btn--small" onClick={() => void handleTaskControl(task, 'run')}>

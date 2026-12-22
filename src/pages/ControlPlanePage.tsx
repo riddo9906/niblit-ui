@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 import { controlPlaneApi, type AgentTaskRecord, type CapabilityRecord, type ModelRecord, type ServiceRecord } from '../services/controlPlaneApi';
+import { fetchCanonicalModelList, type CanonicalModelList } from '../services/niblitApi';
 import { fetchRuntimeDoctor, type RuntimeDoctorReport } from '../services/doctorApi';
 import { useResource } from '../lib/useResource';
 import { EmptyState, SectionHeader } from '../components/ui/States';
@@ -28,6 +29,7 @@ export default function ControlPlanePage() {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
   const models = useResource(() => controlPlaneApi.models(), { intervalMs: 30000 });
+  const modelList = useResource(() => fetchCanonicalModelList(), { intervalMs: 30000 });
   const services = useResource(() => controlPlaneApi.services(), { intervalMs: 15000 });
   const capabilities = useResource(() => controlPlaneApi.capabilities(), { intervalMs: 60000 });
   const architecture = useResource(() => controlPlaneApi.architecture(), { intervalMs: 0 });
@@ -47,7 +49,7 @@ export default function ControlPlanePage() {
   }, []);
 
   const tabs: Array<{ id: Tab; label: string; meta?: string }> = [
-    { id: 'models', label: 'Models', meta: models.data ? `${models.data.models.length}` : undefined },
+    { id: 'models', label: 'Models', meta: modelList.data ? `${modelList.data.data.length}` : undefined },
     { id: 'services', label: 'Services', meta: services.data ? `${services.data.healthy}/${services.data.services.length}` : undefined },
     { id: 'capabilities', label: 'Capabilities', meta: capabilities.data ? `${capabilities.data.enabled} enabled` : undefined },
     { id: 'architecture', label: 'Architecture' },
@@ -91,6 +93,13 @@ export default function ControlPlanePage() {
 
       {tab === 'models' && (
         <section>
+          <SectionHeader
+            title="Core model list"
+            meta={modelList.data ? `${modelList.data.data.length} executable · ${modelList.data.schema}` : undefined}
+          />
+          {modelList.error && <EmptyState kind="unavailable" title="Core model list unreachable" hint={modelList.error} />}
+          {modelList.data && <CanonicalModelTable payload={modelList.data} />}
+
           <SectionHeader
             title="GGUF models"
             meta={models.data ? `${models.data.models.length} registered · ${models.data.runtime.available ? 'runtime reachable' : models.data.runtime.error ?? 'runtime unavailable'}` : undefined}
@@ -421,6 +430,32 @@ export default function ControlPlanePage() {
         </section>
       )}
       {tab === 'mcp' && <McpControlPanel />}
+    </div>
+  );
+}
+
+export function CanonicalModelTable({ payload }: { payload: CanonicalModelList }) {
+  return (
+    <div className="ops-table" aria-label="Core canonical model list">
+      <div className="ops-row ops-row--head">
+        <span>Model ID</span>
+        <span>Object</span>
+        <span>Owned by</span>
+        <span>Availability</span>
+        <span>Source</span>
+      </div>
+      {payload.data.map((model) => (
+        <div className="ops-row" key={model.id}>
+          <span className="ops-row__strong"><code>{model.id}</code></span>
+          <span>{model.object || 'model'}</span>
+          <span>{model.owned_by || '—'}</span>
+          <span>{model.availability || '—'}</span>
+          <span>{model.source || '—'}</span>
+        </div>
+      ))}
+      {!payload.data.length && (
+        <div className="ops-row"><span>No executable models reported by Core.</span></div>
+      )}
     </div>
   );
 }

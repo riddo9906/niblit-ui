@@ -18,17 +18,23 @@ const ExecutionPage = lazy(() => import('./pages/ExecutionPage'));
 const ChatPage = lazy(() => import('./pages/ChatPage'));
 const FilesPage = lazy(() => import('./pages/FilesPage'));
 const MemoryPage = lazy(() => import('./pages/MemoryPage'));
+const ApprovalsPage = lazy(() => import('./pages/ApprovalsPage'));
 const TradingPage = lazy(() => import('./pages/TradingPage'));
 const CommandsPage = lazy(() => import('./pages/CommandsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const ArchitecturePage = lazy(() => import('./pages/ArchitecturePage'));
 const ControlPlanePage = lazy(() => import('./pages/ControlPlanePage'));
+const DeveloperPage = lazy(() => import('./pages/DeveloperPage'));
 const MarketDeskPage = lazy(() => import('./pages/MarketDeskPage'));
 const McsPage = lazy(() => import('./pages/McsPage'));
 const IntelPage = lazy(() => import('./pages/IntelPage'));
 const BrowserPage = lazy(() => import('./pages/BrowserPage'));
 const CapabilitiesPage = lazy(() => import('./pages/CapabilitiesPage'));
 const DeskPage = lazy(() => import('./pages/DeskPage'));
+const SpatialPage = lazy(() => import('./pages/SpatialPage'));
+const HarnessesPage = lazy(() => import('./pages/HarnessesPage'));
+const PlaybookPage = lazy(() => import('./pages/PlaybookPage'));
+const CollabRoomPage = lazy(() => import('./pages/CollabRoomPage'));
 const ConsoleHubPage = lazy(() => import('./consoles/ConsoleHubPage'));
 const ConsoleWindowPage = lazy(() => import('./consoles/ConsoleWindowPage'));
 
@@ -60,12 +66,18 @@ function App() {
                 <Route path="/chat" element={<ChatPage />} />
                 <Route path="/files" element={<FilesPage />} />
                 <Route path="/memory" element={<MemoryPage />} />
+                <Route path="/approvals" element={<ApprovalsPage />} />
                 <Route path="/trading" element={<TradingPage />} />
                 <Route path="/commands" element={<CommandsPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="/architecture" element={<ArchitecturePage />} />
                 <Route path="/desk" element={<DeskPage />} />
+                <Route path="/spatial" element={<SpatialPage />} />
+                <Route path="/harnesses" element={<HarnessesPage />} />
+                <Route path="/playbook" element={<PlaybookPage />} />
+                <Route path="/collab-room" element={<CollabRoomPage />} />
                 <Route path="/control" element={<ControlPlanePage />} />
+                <Route path="/developer" element={<DeveloperPage />} />
                 <Route path="/market" element={<MarketDeskPage />} />
                 <Route path="/mcs" element={<McsPage />} />
                 <Route path="/intel" element={<IntelPage />} />

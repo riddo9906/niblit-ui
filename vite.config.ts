@@ -20,6 +20,22 @@ export default defineConfig(({ mode }) => {
     .map((host) => host.trim())
     .filter(Boolean);
   const output = process.env.NIBLIT_UI_DIST_DIR;
+  // A browser page load (hard reload) of an app route must get the SPA
+  // index.html, not a same-named API route on Core or Cloud. APIs keep going
+  // to their services. App routes here: /chat, /market, /control, /memory,
+  // /trading.
+  const appRoutePaths = new Set([
+    '/chat', '/chat/', '/market', '/market/', '/control', '/control/',
+    '/memory', '/memory/', '/trading', '/trading/',
+  ]);
+  const appRouteBypass = (req: { method?: string; url?: string }) => {
+    const method = (req.method || 'GET').toUpperCase();
+    const path = (req.url || '').split('?')[0];
+    if ((method === 'GET' || method === 'HEAD') && appRoutePaths.has(path)) {
+      return '/index.html';
+    }
+    return undefined;
+  };
 
   return {
     plugins: [react()],
@@ -46,17 +62,17 @@ export default defineConfig(({ mode }) => {
       },
       proxy: {
         '/api': { target: apiTarget, changeOrigin: true },
-        '/control': { target: apiTarget, changeOrigin: true },
-        '/market': { target: apiTarget, changeOrigin: true },
-        '/chat': { target: apiTarget, changeOrigin: true },
+        '/control': { target: apiTarget, changeOrigin: true, bypass: appRouteBypass },
+        '/market': { target: apiTarget, changeOrigin: true, bypass: appRouteBypass },
+        '/chat': { target: apiTarget, changeOrigin: true, bypass: appRouteBypass },
         '/health': { target: apiTarget, changeOrigin: true },
-        '/memory': { target: apiTarget, changeOrigin: true },
+        '/memory': { target: apiTarget, changeOrigin: true, bypass: appRouteBypass },
         '/ws': { target: apiTarget, ws: true, changeOrigin: true },
         '/v1': { target: cloudTarget, changeOrigin: true },
         // Governed trading control (mode, approval, dispatch) lives on Cloud. The
         // Android mirror reaches it through this proxy; Cloud refuses a remote
         // caller without the service token, which the browser never holds.
-        '/trading': { target: cloudTarget, changeOrigin: true },
+        '/trading': { target: cloudTarget, changeOrigin: true, bypass: appRouteBypass },
         // Market Cognition System reads. Only the two API paths are proxied:
         // '/mcs' itself must stay the app route, and a dev client can send
         // VITE_NIBLIT_MCS_URL=/mcs to reach these same-origin paths.

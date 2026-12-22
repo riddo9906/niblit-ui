@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import ControlPlanePage from '../pages/ControlPlanePage';
+import ControlPlanePage, { CanonicalModelTable } from '../pages/ControlPlanePage';
+import { parseCanonicalModelList } from '../services/niblitApi';
 
 describe('ControlPlanePage render', () => {
   const fetchMock = vi.fn();
@@ -9,6 +10,22 @@ describe('ControlPlanePage render', () => {
     fetchMock.mockReset();
     fetchMock.mockImplementation((input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('/v1/inference/models')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              schema: 'niblit.model-list/1',
+              object: 'list',
+              data: [
+                { id: 'qwen2.5-coder-3b', object: 'model', owned_by: 'niblit' },
+                { id: 'llama3.2-1b', object: 'model', owned_by: 'niblit' },
+              ],
+              local_cloud_available: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
       if (url.includes('/control/models')) {
         return Promise.resolve(
           new Response(
@@ -118,7 +135,48 @@ describe('ControlPlanePage render', () => {
     expect(html).toContain('Audit');
     expect(html).toContain('Doctor');
     expect(html).toContain('MCP');
+    expect(html).toContain('Core model list');
     expect(html).toContain('GGUF models');
     expect(html).toContain('Cognitive roles');
+  });
+});
+
+describe('canonical model list adapter', () => {
+  const payload = {
+    schema: 'niblit.model-list/1',
+    object: 'list',
+    data: [
+      { id: 'qwen2.5-coder-3b', object: 'model', created: 1797440512, owned_by: 'niblit' },
+      { id: 'qwen2.5-0.5b', object: 'model', created: 1797440512, owned_by: 'niblit' },
+      { id: 'llama3.2-1b', object: 'model', created: 1797440512, owned_by: 'niblit' },
+      { id: 'qwen2.5-0.5b-behaviour', object: 'model', created: 1797440512, owned_by: 'niblit' },
+    ],
+    local_cloud_available: true,
+  };
+
+  it('parses the Core niblit.model-list/1 payload and renders model ids', () => {
+    const parsed = parseCanonicalModelList(payload);
+    expect(parsed.schema).toBe('niblit.model-list/1');
+    expect(parsed.data.map((model) => model.id)).toEqual([
+      'qwen2.5-coder-3b',
+      'qwen2.5-0.5b',
+      'llama3.2-1b',
+      'qwen2.5-0.5b-behaviour',
+    ]);
+    const html = renderToStaticMarkup(<CanonicalModelTable payload={parsed} />);
+    for (const id of parsed.data.map((model) => model.id)) expect(html).toContain(id);
+    expect(html).toContain('Core canonical model list');
+  });
+
+  it('rejects a payload with an unexpected schema', () => {
+    expect(() => parseCanonicalModelList({ ...payload, schema: 'other/1' })).toThrow(
+      'Unexpected model-list schema: other/1',
+    );
+  });
+
+  it('rejects a payload without a data array', () => {
+    expect(() => parseCanonicalModelList({ schema: 'niblit.model-list/1', object: 'list' })).toThrow(
+      'Core model list response has no data array.',
+    );
   });
 });

@@ -33,8 +33,11 @@ export default function LiveDesktopPanel() {
     status,
     streamUrl,
     controlRefusal,
+    streamFailure,
     toggleLive,
     refreshStream,
+    retryStream,
+    noteStreamLoaded,
     reportStreamRefusal,
     syncOverlayState,
     setRemoteOverlay,
@@ -347,6 +350,7 @@ export default function LiveDesktopPanel() {
       Escape: 'esc',
       Backspace: 'backspace',
       Delete: 'delete',
+      Insert: 'insert',
       ArrowUp: 'up',
       ArrowDown: 'down',
       ArrowLeft: 'left',
@@ -355,20 +359,47 @@ export default function LiveDesktopPanel() {
       End: 'end',
       PageUp: 'pageup',
       PageDown: 'pagedown',
+      ' ': 'space',
+      CapsLock: 'capslock',
+      PrintScreen: 'printscreen',
+      ContextMenu: 'apps',
     };
-    if ((e.ctrlKey || e.metaKey) && e.key.length === 1) {
-      e.preventDefault();
-      void sendControl('input.hotkey', { keys: ['ctrl', e.key.toLowerCase()] }, stageRef.current);
-      return;
+    const punctuationMap: Record<string, string> = {
+      ';': 'semicolon', '=': 'equals', ',': 'comma', '-': 'minus', '.': 'period',
+      '/': 'slash', '`': 'backtick', '[': 'lbracket', '\\': 'backslash',
+      ']': 'rbracket', "'": 'quote',
+    };
+    const special = specialMap[e.key] || (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key) ? e.key.toLowerCase() : undefined);
+    const modifiers: string[] = [];
+    if (e.ctrlKey) modifiers.push('ctrl');
+    if (e.altKey) modifiers.push('alt');
+    if (e.shiftKey) modifiers.push('shift');
+    if (e.metaKey) modifiers.push('win');
+
+    // Key combinations go through input.hotkey so the desktop app holds the
+    // modifiers. Single keys and typed text stay on input.key / input.type.
+    if (modifiers.length > 0) {
+      let base: string | undefined = special;
+      if (!base && e.key.length === 1) {
+        const lower = e.key.toLowerCase();
+        if (/^[a-z0-9]$/.test(lower)) base = lower;
+        else base = punctuationMap[lower];
+      }
+      if (base) {
+        e.preventDefault();
+        // Shift alone on a printable character produces the shifted character;
+        // let input.type send the exact character in that case.
+        if (modifiers.length === 1 && modifiers[0] === 'shift' && e.key.length === 1) {
+          void sendControl('input.type', { text: e.key }, stageRef.current);
+          return;
+        }
+        void sendControl('input.hotkey', { keys: [...modifiers, base] }, stageRef.current);
+        return;
+      }
     }
-    if (e.altKey && e.key === 'Tab') {
+    if (special) {
       e.preventDefault();
-      void sendControl('input.hotkey', { keys: ['alt', 'tab'] }, stageRef.current);
-      return;
-    }
-    if (specialMap[e.key]) {
-      e.preventDefault();
-      void sendControl('input.key', { key: specialMap[e.key] }, stageRef.current);
+      void sendControl('input.key', { key: special }, stageRef.current);
       return;
     }
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -446,9 +477,9 @@ export default function LiveDesktopPanel() {
             ))}
           </select>
           <select value={fps} onChange={(e) => setFps(Number(e.target.value))}>
-            <option value={4}>4 FPS</option>
-            <option value={6}>6 FPS</option>
-            <option value={10}>10 FPS</option>
+            <option value={60}>60 FPS</option>
+            <option value={30}>30 FPS</option>
+            <option value={15}>15 FPS</option>
           </select>
           <select value={action} onChange={(e) => setAction(e.target.value)}>
             <option value="touch.auto">Touch / Auto (Tap, Drag, Hold)</option>
@@ -467,7 +498,7 @@ export default function LiveDesktopPanel() {
               onClick={() => {
                 refreshStream('manual sync');
                 void syncOverlayState();
-                if (stayOnFeed && keepInFront) {
+                if (stayOnFeed) {
                   stageRef.current?.focus({ preventScroll: true });
                 }
               }}
@@ -531,7 +562,7 @@ export default function LiveDesktopPanel() {
             type="button"
             aria-pressed={keepInFront}
             onClick={() => setKeepInFront((v) => !v)}
-            title="Keep the Niblit window on top while navigating the desktop"
+            title="Keep the Niblit window on top (leave off to minimize and use other apps freely)"
           >
             {keepInFront ? 'Keep in Front: ON' : 'Keep in Front: OFF'}
           </button>
@@ -539,7 +570,7 @@ export default function LiveDesktopPanel() {
             type="button"
             aria-pressed={stayOnFeed}
             onClick={() => setStayOnFeed((v) => !v)}
-            title="Re-pin the live feed window and stage focus after desktop actions"
+            title="Refocus the live stage after desktop actions (leave off to work in other apps freely)"
           >
             {stayOnFeed ? 'Stay on Feed: ON' : 'Stay on Feed: OFF'}
           </button>
@@ -645,19 +676,16 @@ export default function LiveDesktopPanel() {
             alt="Live desktop stream"
             draggable={false}
             onLoad={() => {
-              if (stayOnFeed && keepInFront) {
+              noteStreamLoaded();
+              if (stayOnFeed) {
                 stageRef.current?.focus({ preventScroll: true });
               }
             }}
             onError={() => {
               if (!live) return;
-              // Say why the picture stopped. A refusal (429, "the live view is
-              // already held") is invisible to an <img>, so ask the route and
-              // put its message in the status line before reconnecting.
+              // Ask the route once. The store applies backoff and shows one
+              // clear message with one Retry action; never hammer the slot.
               void reportStreamRefusal();
-              window.setTimeout(() => {
-                refreshStream('stream reconnect');
-              }, 800);
             }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -679,6 +707,29 @@ export default function LiveDesktopPanel() {
           />
         ) : (
           <span className="muted" style={{ padding: '1rem' }}>Live stream paused.</span>
+        )}
+        {live && streamFailure && (
+          <div
+            role="alert"
+            data-stream-failure={streamFailure.code}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 5,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '0.6rem',
+              padding: '1rem',
+              background: 'rgba(6, 11, 18, 0.9)',
+              color: '#e2e8f0',
+              textAlign: 'center',
+            }}
+          >
+            <span>{streamFailure.message}</span>
+            <button type="button" onClick={retryStream}>Retry</button>
+          </div>
         )}
         {feedback && (
           <div

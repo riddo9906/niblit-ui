@@ -182,3 +182,111 @@
 @media (max-width: 1080px) {
   .ollama-four-pane-grid, .ollama-controls-grid { grid-template-columns: 1fr; }
 }
+
+/* The agent workspace lives in a narrow rail. Every grid inside it is one
+   column, long tokens wrap, and each pane scrolls on its own so nothing
+   overlaps or pushes the rail wide. */
+.ollama-workspace { display: grid; gap: 10px; margin: 0; min-width: 0; }
+.ollama-tabs { position: sticky; top: 0; z-index: 3; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px; border: 1px solid var(--console-border); border-radius: 12px; background: var(--console-surface); }
+.ollama-tab { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 7px 2px; border: 0; border-radius: 9px; background: transparent; color: var(--text-dim, #94a3b8); font: 600 10.5px var(--mono, monospace); letter-spacing: 0.04em; cursor: pointer; }
+.ollama-tab:hover { color: var(--text, #e2e8f0); }
+.ollama-tab--active { background: color-mix(in srgb, var(--surface3, #1e293b) 92%, transparent); color: var(--text, #e2e8f0); }
+.ollama-tab__dot { width: 5px; height: 5px; border-radius: 50%; background: var(--info, #38bdf8); }
+.ollama-pane { min-width: 0; padding: 12px; border-radius: 14px; }
+.ollama-pane__head { gap: 8px; }
+.ollama-pane__head h2, .ollama-pane__head h3 { font-size: 14px; line-height: 1.3; overflow-wrap: anywhere; }
+.ollama-pane .n-console-kicker { font-size: 9.5px; }
+.ollama-controls-grid, .ollama-four-pane-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.ollama-binding-strip { flex-direction: column; align-items: flex-start; gap: 4px; font-size: 10.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.ollama-stream-box, .ollama-task-list, .ollama-memory-list { max-height: 46vh; }
+.ollama-turn, .ollama-trace-card, .ollama-task-card, .ollama-memory-card { min-width: 0; }
+.ollama-turn header { flex-wrap: wrap; }
+.ollama-turn p, .ollama-memory-card p, .ollama-task-card small, .ollama-traces span { overflow-wrap: anywhere; }
+.ollama-turn pre, .ollama-trace-card pre, .ollama-diff-viewer pre { max-height: 200px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.ollama-task-card__top { flex-wrap: wrap; align-items: flex-start; }
+.ollama-composer textarea { min-height: 62px; resize: vertical; }
+.ollama-skills-strip > div { gap: 4px; }
+.ollama-skills-strip .n-console-chip { max-width: 100%; overflow-wrap: anywhere; }
+.ollama-pane .ops-select, .ollama-pane .ops-role { min-width: 0; }
+@media (max-width: 760px) {
+  .ollama-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ── Coding workspace: model, swarm, conversation and trace in one view ── */
+.cw-shell {
+  display: grid;
+  grid-template-columns: minmax(230px, 290px) minmax(0, 1fr) minmax(230px, 320px);
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 12px 12px;
+}
+.cw-column {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.cw-column--main { overflow: hidden; }
+.cw-column--main > .chat-main { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.cw-column--main .chat-log { max-height: none; min-height: 120px; }
+.cw-panel {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cw-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cw-note { font-size: 11px; color: var(--muted); margin: 0; line-height: 1.45; }
+.cw-pair { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+.cw-switch { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.cw-members { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
+.cw-member {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.cw-member.is-on { border-color: var(--accent); background: var(--surface3); }
+.cw-member__pick { display: flex; gap: 6px; align-items: center; font-size: 11px; min-width: 0; }
+.cw-member__pick span { display: flex; flex-direction: column; min-width: 0; }
+.cw-member__pick strong { font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-member__pick small { color: var(--muted); font-size: 10px; }
+.cw-member__role { width: auto; font-size: 10px; padding: 2px 4px; }
+.cw-panel--fold > summary { cursor: pointer; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.cw-trace-list { display: flex; flex-direction: column; gap: 6px; }
+.cw-trace {
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--border2);
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cw-trace--running { border-left-color: var(--warning); }
+.cw-trace--completed { border-left-color: #22c55e; }
+.cw-trace--failed { border-left-color: #ef4444; }
+.cw-trace__top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; }
+.cw-trace small { color: var(--muted); font-size: 10px; word-break: break-all; }
+.chat-stream-btn {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border2);
+  background: var(--surface3);
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.chat-stream-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+@media (max-width: 1400px) {
+  .cw-shell { grid-template-columns: minmax(210px, 260px) minmax(0, 1fr); }
+  .cw-column--trace { grid-column: 1 / -1; max-height: 240px; }
+}

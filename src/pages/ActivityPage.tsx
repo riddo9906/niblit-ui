@@ -14,8 +14,13 @@ interface TraceSummary {
   id?: string;
   span_count?: number;
   services?: string[];
+  root?: string;
+  root_service?: string;
+  start_time?: string;
   started_at?: string;
   ended_at?: string;
+  duration_ms?: number;
+  errors?: number;
   status?: string;
   root_operation?: string;
 }
@@ -24,6 +29,7 @@ interface Span {
   span_id?: string;
   trace_id?: string;
   parent_span_id?: string | null;
+  parent_id?: string | null;
   name?: string;
   service?: string;
   service_name?: string;
@@ -61,12 +67,12 @@ export default function ActivityPage() {
     const controller = new AbortController();
     setLoading(true);
     Promise.all([
-      getJson<{ traces: TraceSummary[]; total?: number }>('/telemetry/traces?limit=40'),
+      getJson<{ traces: TraceSummary[]; total?: number; count?: number }>('/telemetry/traces?limit=40'),
       getJson<Record<string, unknown>>('/telemetry/status'),
     ]).then(([list, telemetry]) => {
       if (controller.signal.aborted) return;
       setTraces(list.traces ?? []);
-      setTotal(list.total ?? null);
+      setTotal(list.count ?? list.total ?? null);
       setStatus(telemetry);
       setError('');
     }).catch((cause: Error) => {
@@ -134,9 +140,9 @@ export default function ActivityPage() {
                     onClick={() => setParams(id ? { trace: id } : {})}
                   >
                     <code>{id.slice(0, 18)}</code>
-                    <span>{trace.root_operation || trace.status || 'operation'}</span>
+                    <span>{trace.root || trace.root_operation || trace.status || 'operation'}</span>
                     <span className="activity-trace__meta">
-                      {trace.span_count ?? '?'} spans · {trace.started_at ? new Date(trace.started_at).toLocaleTimeString() : 'time unreported'}
+                      {trace.span_count ?? '?'} spans · {(trace.start_time || trace.started_at) ? new Date(String(trace.start_time || trace.started_at)).toLocaleTimeString() : 'time unreported'}
                     </span>
                   </button>
                 </li>
@@ -167,12 +173,12 @@ export default function ActivityPage() {
                       <td><code>{(span.span_id || String(index)).slice(0, 12)}</code></td>
                       <td>{span.service || span.service_name || '—'}</td>
                       <td>
-                        <span style={{ paddingLeft: span.parent_span_id ? 10 : 0 }}>
-                          {span.parent_span_id ? '↳ ' : ''}{span.name || 'span'}
+                        <span style={{ paddingLeft: (span.parent_id || span.parent_span_id) ? 10 : 0 }}>
+                          {(span.parent_id || span.parent_span_id) ? '↳ ' : ''}{span.name || 'span'}
                         </span>
                       </td>
                       <td>{typeof span.duration_ms === 'number' ? `${span.duration_ms.toFixed(1)} ms` : '—'}</td>
-                      <td><span className={`search-badge search-badge--${span.status === 'error' ? 'bad' : 'ok'}`}>{span.status || 'ok'}</span></td>
+                      <td><span className={`search-badge search-badge--${String(span.status || '').toLowerCase() === 'error' ? 'bad' : 'ok'}`}>{span.status || 'ok'}</span></td>
                     </tr>
                   ))}
                 </tbody>

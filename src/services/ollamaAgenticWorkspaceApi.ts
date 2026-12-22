@@ -76,6 +76,7 @@ export async function streamOllamaChat(
       model: options.model,
       keepAlive: options.keepAlive.trim() || null,
       numCtx: options.numCtx,
+      numGpu: options.numGpu ?? null,
       temperature: options.temperature,
       format: parsedFormat ?? null,
       messages,

@@ -9,6 +9,7 @@ export interface Preferences {
   uiTransparency: number; /** Show the live pulsing Niblit mark behind the interface. */
   ambientBackground: boolean;
   eventLimit: number; showRaw: boolean; confirmActions: boolean; sendOnEnter: boolean;
+  developerMode: boolean;
   defaultModel: string; temperature: number; maxTokens: number;
 }
 export const defaultPreferences: Preferences = {
@@ -16,7 +17,8 @@ export const defaultPreferences: Preferences = {
   theme: 'dark', density: 'comfortable', textScale: 100, reduceMotion: false,
   uiTransparency: 30, ambientBackground: true,
   liveUpdates: true, refreshSeconds: 10, eventLimit: 200, showRaw: false,
-  confirmActions: true, sendOnEnter: true, defaultModel: '', temperature: 0.2, maxTokens: 512,
+  confirmActions: true, sendOnEnter: true, developerMode: false,
+  defaultModel: '', temperature: 0.2, maxTokens: 512,
 };
 const LEGACY_KEY = 'niblit.preferences.v1';
 const RELEASE_PROFILE = import.meta.env.VITE_NIBLIT_RELEASE_PROFILE || '';
@@ -43,7 +45,7 @@ export function normalizePreferences(value: Partial<Preferences>): Preferences {
   p.eventLimit = Math.round(clamp(value.eventLimit, 200, 20, 1000));
   p.temperature = clamp(value.temperature, 0.2, 0, 2);
   p.maxTokens = Math.round(clamp(value.maxTokens, 512, 32, 4096));
-  for (const key of ['reduceMotion', 'liveUpdates', 'showRaw', 'confirmActions', 'sendOnEnter', 'ambientBackground'] as const) {
+  for (const key of ['reduceMotion', 'liveUpdates', 'showRaw', 'confirmActions', 'sendOnEnter', 'ambientBackground', 'developerMode'] as const) {
     p[key] = typeof value[key] === 'boolean' ? value[key] : defaultPreferences[key];
   }
   p.defaultModel = typeof value.defaultModel === 'string' ? value.defaultModel.slice(0, 200) : '';

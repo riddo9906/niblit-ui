@@ -61,6 +61,8 @@ export interface InspectionRecord {
   main_text_chars: number;
   main_text_sha256: string;
   selected_text_sha256: string;
+  interactive?: Array<{ tag: string; role?: string; type?: string; text: string; selector: string; href?: string }>;
+  flash?: Array<{ url: string; kind: string; title?: string }>;
   captured_at: string;
   trust: string;
 }
@@ -97,6 +99,69 @@ export interface TraceSummary {
   span_count: number;
   duration_ms: number;
   spans: Array<{ span_id: string; name: string; service: string; duration_ms: number; depth: number; status: string }>;
+}
+
+export interface BrowserSettings {
+  profile: string;
+  homepage: string;
+  search_engine: string;
+  default_zoom: number;
+  adblock_enabled: boolean;
+  adblock_allowlist: string[];
+  downloads_enabled: boolean;
+  gpu_mode: 'default' | 'disabled' | 'low_power';
+  clear_on_exit: boolean;
+  send_do_not_track: boolean;
+  save_passwords: boolean;
+}
+
+export interface HistoryEntry {
+  id: number;
+  url: string;
+  title: string;
+  profile: string;
+  session_id?: string;
+  tab_id?: string;
+  visited_at: string;
+  deduped?: boolean;
+}
+
+export interface VaultEntry {
+  id: number;
+  origin: string;
+  username: string;
+  protector?: string;
+  password_set: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface VaultFillTicket {
+  ticket: string;
+  origin: string;
+  username: string;
+  expires_in: number;
+  single_use: boolean;
+}
+
+export interface VaultCredentials {
+  origin: string;
+  username: string;
+  password: string;
+}
+
+export interface BrowserActionRecord {
+  id: string;
+  session_id: string;
+  tab_id: string;
+  page_url: string;
+  action: 'navigate' | 'click' | 'type' | 'scroll' | 'click_at' | 'key' | 'open_tab' | 'switch_tab';
+  arguments: Record<string, unknown>;
+  status: 'pending' | 'completed' | 'failed';
+  approval_digest?: string;
+  requested_by?: string;
+  observation?: Record<string, unknown> | null;
+  error?: string;
 }
 
 export const browserApi = {
@@ -141,6 +206,11 @@ export const browserApi = {
     main_text: string;
     links: Array<{ href: string; text: string }>;
     metadata: Record<string, string>;
+    interactive?: Array<{ tag: string; role?: string; type?: string; text: string; selector: string; href?: string }>;
+    flash?: Array<{ url: string; kind: string; title?: string }>;
+    screenshot_path?: string;
+    scroll_x?: number;
+    scroll_y?: number;
   }) =>
     request<InspectionRecord>('/browser/inspect', { method: 'POST', body: JSON.stringify(payload) }),
   researchPage: (sessionId: string, tabId: string, objective = '') =>
@@ -168,4 +238,59 @@ export const browserApi = {
     request<{ cloud: { available: boolean; reason: string }; semantic_index: { available: boolean; model_id?: string } }>(
       '/internet/capabilities',
     ),
+  settings: () => request<{ contract: string; settings: BrowserSettings }>('/browser/settings'),
+  updateSettings: (patch: Partial<BrowserSettings>) =>
+    request<{ contract: string; settings: BrowserSettings }>('/browser/settings', {
+      method: 'PUT', body: JSON.stringify(patch),
+    }),
+  recordHistory: (body: { url: string; title?: string; profile?: string; session_id?: string; tab_id?: string }) =>
+    request<{ entry: HistoryEntry }>('/browser/history', { method: 'POST', body: JSON.stringify(body) }),
+  history: (q = '', limit = 100, profile?: string) => {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    if (profile) params.set('profile', profile);
+    return request<{ entries: HistoryEntry[]; count: number }>(`/browser/history?${params.toString()}`);
+  },
+  deleteHistory: (id: number) =>
+    request<{ deleted: number }>(`/browser/history/${id}`, { method: 'DELETE' }),
+  clearHistory: (sessionId = '', profile = '') => {
+    const params = new URLSearchParams();
+    if (sessionId) params.set('session_id', sessionId);
+    if (profile) params.set('profile', profile);
+    const qs = params.toString();
+    return request<{ removed: number }>(`/browser/history${qs ? `?${qs}` : ''}`, { method: 'DELETE' });
+  },
+  vaultList: () =>
+    request<{ entries: VaultEntry[]; count: number; protector: string; note: string }>('/browser/vault'),
+  vaultSave: (body: { site_url: string; username: string; password: string }) =>
+    request<{ entry: VaultEntry; note: string }>('/browser/vault', { method: 'POST', body: JSON.stringify(body) }),
+  vaultDelete: (id: number) =>
+    request<{ deleted: number }>(`/browser/vault/${id}`, { method: 'DELETE' }),
+  vaultFillTicket: (id: number, siteUrl: string) =>
+    request<VaultFillTicket>(`/browser/vault/${id}/fill-ticket`, {
+      method: 'POST', body: JSON.stringify({ site_url: siteUrl }),
+    }),
+  vaultConsume: (ticket: string) =>
+    request<VaultCredentials>('/browser/vault/fill/consume', {
+      method: 'POST', body: JSON.stringify({ ticket }),
+    }),
+  pendingActions: (sessionId: string) =>
+    request<{ actions: BrowserActionRecord[]; count: number }>(
+      `/browser/actions?session_id=${encodeURIComponent(sessionId)}&status=pending`,
+    ),
+  reportActionResult: (actionId: string, body: { observation: Record<string, unknown>; error?: string; status: 'completed' | 'failed' }) =>
+    request<{ action: BrowserActionRecord }>(`/browser/actions/${encodeURIComponent(actionId)}/result`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  /** Replay an approved browser tool call through Core's one governed command path. */
+  executeApprovedTool: (command: string, args: Record<string, unknown>, approvalId: string) =>
+    request<{ status: string; result?: unknown; error?: string | null }>('/api/commands/execute', {
+      method: 'POST',
+      body: JSON.stringify({ command, arguments: { ...args, approval_id: approvalId }, workspace_id: 'browser' }),
+    }),
+  agentToolApprovals: () =>
+    request<{ items: Array<Record<string, unknown>>; count: number }>('/control/approvals/agent-tools'),
+  agentToolDecision: (approvalId: string, approve: boolean, actionDigest: string) =>
+    request<Record<string, unknown>>(`/control/approvals/agent-tools/${encodeURIComponent(approvalId)}/decision`, {
+      method: 'POST', body: JSON.stringify({ approve, action_digest: actionDigest }),
+    }),
 };

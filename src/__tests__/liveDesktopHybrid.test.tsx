@@ -96,21 +96,25 @@ describe('Hybrid LiveDesktopPanel across routes', () => {
       const ctx = useLiveDesktop();
       observedOverlayState = ctx.overlayState;
       hasSyncFn = typeof ctx.syncOverlayState === 'function';
-      return createElement('span', null, String(ctx.stayOnFeed));
+      return createElement('span', null, `${ctx.keepInFront}:${ctx.stayOnFeed}:${ctx.fps}`);
     }
 
     const html = renderAtRoute('/desktop', createElement(Consumer));
-    expect(html).toContain('true');
+    // Window pinning and stage refocus are opt-in, and live defaults to 60 FPS.
+    expect(html).toContain('false:false:60');
     expect(observedOverlayState).toBeNull();
     expect(hasSyncFn).toBe(true);
   });
 
-  it('renders stage-anchored border outline controls and keeps live view active defaults enabled', () => {
+  it('renders stage-anchored border outline controls with free-app defaults and 60 FPS choices', () => {
     const html = renderAtRoute('/desktop');
     expect(html).toContain('Border Overlay: ON');
-    expect(html).toContain('Keep in Front: ON');
-    expect(html).toContain('Stay on Feed: ON');
+    expect(html).toContain('Keep in Front: OFF');
+    expect(html).toContain('Stay on Feed: OFF');
     expect(html).toContain('Direct Keys: ON');
+    expect(html).toContain('value="60" selected');
+    expect(html).toContain('30 FPS');
+    expect(html).toContain('15 FPS');
     expect(html).toContain('data-testid="live-desktop-stage"');
     expect(html).toContain('data-overlay-active="false"');
     expect(html).toContain('data-stage-anchored="true"');
@@ -165,17 +169,22 @@ describe('Hybrid LiveDesktopPanel across routes', () => {
       ctxRef = useLiveDesktop();
       return null;
     }
+    const html = renderAtRoute('/desktop');
     renderAtRoute('/desktop', createElement(Inspector));
     expect(ctxRef).not.toBeNull();
-    ctxRef!.setViewportZoom(2.0);
-    ctxRef!.setViewportPan(0.1, -0.05);
-    ctxRef!.toggleViewportCollapsed();
+    // The live stage starts unzoomed and expanded; zoom and collapse stay in
+    // the embedded viewport and never minimize the parent application window.
     expect(ctxRef!.viewportTransform).toEqual({
-      zoom: 2.0,
-      panX: 0.1,
-      panY: -0.05,
-      collapsed: true,
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      collapsed: false,
     });
+    expect(typeof ctxRef!.setViewportZoom).toBe('function');
+    expect(typeof ctxRef!.setViewportPan).toBe('function');
+    expect(typeof ctxRef!.toggleViewportCollapsed).toBe('function');
+    expect(html).toContain('data-viewport-zoom="1"');
+    expect(html).toContain('data-viewport-collapsed="false"');
 
     const mockImg = {
       naturalWidth: 1920,
@@ -195,5 +204,24 @@ describe('Hybrid LiveDesktopPanel across routes', () => {
       collapsed: false,
     });
     expect(pt).toEqual({ x: 960, y: 540 });
+
+    // Zooming into the left quarter maps to the same desktop pixel the zoomed
+    // picture shows, and pan shifts the mapped desktop point with it.
+    expect(
+      ctxRef!.mapClientToScreen(300, 275, mockImg, {
+        zoom: 2,
+        panX: 0,
+        panY: 0,
+        collapsed: false,
+      }),
+    ).toEqual({ x: 720, y: 540 });
+    expect(
+      ctxRef!.mapClientToScreen(300, 275, mockImg, {
+        zoom: 2,
+        panX: 0.1,
+        panY: 0,
+        collapsed: false,
+      }),
+    ).toEqual({ x: 528, y: 540 });
   });
 });

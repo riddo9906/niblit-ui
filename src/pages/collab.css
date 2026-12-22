@@ -1,0 +1,127 @@
+.collab-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1000px) {
+  .collab-layout { grid-template-columns: 1fr; }
+}
+
+.collab-transcript { min-height: 420px; }
+
+.collab-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.collab-msg {
+  border: 1px solid rgba(120, 140, 170, 0.25);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(15, 22, 34, 0.45);
+}
+
+.collab-msg--mine {
+  border-color: rgba(90, 180, 255, 0.45);
+  background: rgba(30, 60, 95, 0.35);
+}
+
+.collab-msg__head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+
+.collab-msg__meta {
+  opacity: 0.65;
+  font-size: 11px;
+}
+
+.collab-msg__body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.collab-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.collab-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid rgba(120, 140, 170, 0.35);
+  background: rgba(10, 16, 26, 0.6);
+  color: inherit;
+  padding: 8px;
+  font: inherit;
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+
+.collab-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.collab-select {
+  border-radius: 6px;
+  border: 1px solid rgba(120, 140, 170, 0.35);
+  background: rgba(10, 16, 26, 0.8);
+  color: inherit;
+  padding: 6px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.collab-pings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.collab-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.collab-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.collab-pinglist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: 12px;
+}
+
+.collab-pingrow {
+  border-bottom: 1px solid rgba(120, 140, 170, 0.2);
+  padding-bottom: 4px;
+}

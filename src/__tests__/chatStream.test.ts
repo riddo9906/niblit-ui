@@ -60,6 +60,28 @@ describe('sendChatStream', () => {
     expect(result.streaming).toBe(false);
   });
 
+  it('passes the governed tool trace and work cycle from the done frame', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => sseStream([
+      data({ type: 'status', phase: 'governed', streaming: false }),
+      data({ type: 'token', delta: 'System is ready.', final: true, index: 0 }),
+      data({
+        type: 'done', streaming: false, frames: 1, model: 'niblit',
+        tool_trace: [{ tool_call_id: 'chat_tool_1', tool: 'runtime_status', status: 'success', duration_ms: 4.2 }],
+        work_cycle: { cycle_id: 'task-1', task_id: 'task-1', cycles_run: 1, status: 'completed', stop_reason: 'evidence_found' },
+      }),
+      'data: [DONE]\n\n',
+    ])));
+
+    const result = await sendChatStream('What is the system status?', { model: 'niblit' }, {});
+
+    expect(result.toolTrace).toEqual([
+      { tool_call_id: 'chat_tool_1', tool: 'runtime_status', status: 'success', duration_ms: 4.2 },
+    ]);
+    expect(result.workCycle).toMatchObject({
+      cycle_id: 'task-1', cycles_run: 1, status: 'completed', stop_reason: 'evidence_found',
+    });
+  });
+
   it('surfaces an error frame instead of returning a reply', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => sseStream([
       data({ type: 'error', code: 'upstream_error', message: 'provider exploded' }),

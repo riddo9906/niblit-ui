@@ -32,7 +32,7 @@ async function fetchJson<T>(path: string): Promise<T> {
 }
 
 interface CloudHealth {
-  state: 'checking' | 'ready' | 'unreachable' | 'unconfigured';
+  state: 'checking' | 'ready' | 'degraded' | 'unreachable' | 'unconfigured';
   detail: string;
 }
 
@@ -44,12 +44,38 @@ function useCloudHealth(intervalMs = 30_000): CloudHealth {
     if (!CLOUD_BASE_URL_CONFIGURED) return undefined;
     let cancelled = false;
     const probe = async () => {
+      // Prefer Core's authoritative service state: Core owns the probe and
+      // knows whether Cloud is ready, degraded or merely slow to answer.
       try {
-        const response = await fetch(cloudUrl('/health'), { signal: AbortSignal.timeout(2500) });
+        const core = await fetch(apiUrl('/control/services'), {
+          signal: AbortSignal.timeout(8000),
+        });
+        if (core.ok) {
+          const payload = await core.json() as {
+            services?: Array<{ service_id?: string; kind?: string; state?: string; detail?: string }>;
+          };
+          const cloud = (payload.services ?? []).find(
+            (item) => item.service_id === 'cloud' || item.kind === 'inference',
+          );
+          if (cancelled) return;
+          if (cloud?.state === 'ready') {
+            setHealth({ state: 'ready', detail: cloud.detail ?? 'ready' });
+            return;
+          }
+          if (cloud?.state === 'degraded') {
+            setHealth({ state: 'degraded', detail: cloud.detail ?? 'degraded' });
+            return;
+          }
+        }
+      } catch {
+        // Core itself may be busy; fall through to the direct probe.
+      }
+      try {
+        const response = await fetch(cloudUrl('/health'), { signal: AbortSignal.timeout(6000) });
         const payload = await response.json().catch(() => null);
         if (cancelled) return;
         if (!response.ok) {
-          setHealth({ state: 'unreachable', detail: `HTTP ${response.status}` });
+          setHealth({ state: 'degraded', detail: `HTTP ${response.status}` });
           return;
         }
         const status = payload && typeof payload === 'object'
@@ -57,9 +83,12 @@ function useCloudHealth(intervalMs = 30_000): CloudHealth {
           : 'reported';
         setHealth({ state: 'ready', detail: status });
       } catch (exc) {
-        if (!cancelled) {
-          setHealth({ state: 'unreachable', detail: exc instanceof Error ? exc.message : String(exc) });
-        }
+        if (cancelled) return;
+        const message = exc instanceof Error ? exc.message : String(exc);
+        const slow = exc instanceof DOMException && (exc.name === 'TimeoutError' || exc.name === 'AbortError');
+        setHealth(slow
+          ? { state: 'degraded', detail: 'Health probe timed out; Cloud may still be busy.' }
+          : { state: 'unreachable', detail: message });
       }
     };
     void probe();
@@ -242,13 +271,15 @@ export default function DeskPage() {
         />
         <Card
           label="Cloud inference"
-          value={cloud.state === 'checking' ? 'Probing…' : cloud.state === 'ready' ? `Reachable · ${cloud.detail}` : cloud.state === 'unconfigured' ? 'Not configured' : 'Unreachable'}
-          tone={toneFor(cloud.state === 'ready' ? 'ready' : cloud.state === 'checking' ? 'pending' : cloud.state === 'unconfigured' ? 'not configured' : 'unreachable')}
+          value={cloud.state === 'checking' ? 'Probing…' : cloud.state === 'ready' ? `Reachable · ${cloud.detail}` : cloud.state === 'degraded' ? `Degraded · ${cloud.detail}` : cloud.state === 'unconfigured' ? 'Not configured' : 'Unreachable'}
+          tone={toneFor(cloud.state === 'ready' ? 'ready' : cloud.state === 'degraded' ? 'degraded' : cloud.state === 'checking' ? 'pending' : cloud.state === 'unconfigured' ? 'not configured' : 'unreachable')}
           detail={cloud.state === 'ready'
             ? 'Health endpoint answered. Model readiness still comes from the inventory below.'
-            : cloud.state === 'unconfigured'
-              ? cloud.detail
-              : `${cloud.detail} — reported as unreachable rather than assumed healthy.`}
+            : cloud.state === 'degraded'
+              ? 'Core or the direct probe reported a slow or degraded health answer; the service is not assumed unreachable.'
+              : cloud.state === 'unconfigured'
+                ? cloud.detail
+                : `${cloud.detail} — reported as unreachable rather than assumed healthy.`}
         />
       </section>
 

@@ -68,6 +68,123 @@ export type ChannelTransport = 'mjpeg' | 'http-fallback';
 export const LIVE_STREAM_TRANSPORT: ChannelTransport = 'mjpeg';
 /** Heartbeat period while live. Core ends the lease after 5 s of silence. */
 export const LEASE_HEARTBEAT_MS = 2000;
+/** Live stream size that the capture host holds at 60 FPS with headroom. */
+export const LIVE_STREAM_MAX_WIDTH = 960;
+export const LIVE_STREAM_QUALITY = 40;
+export const LIVE_STREAM_FPS_DEFAULT = 60;
+export const LIVE_FPS_CHOICES = [60, 30, 15] as const;
+export const STREAM_RETRY_BASE_MS = 1000;
+export const STREAM_RETRY_MAX_MS = 15000;
+export const STREAM_RETRY_MAX_DELAY_MS = 30000;
+
+export interface StreamFailure {
+  code: string;
+  message: string;
+  status: number | null;
+  retryable: boolean;
+  retryAfterMs: number | null;
+}
+
+export function nextStreamRetryDelay(attempt: number, retryAfterMs: number | null = null): number {
+  const safeAttempt = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : 0;
+  const backoff = Math.min(
+    STREAM_RETRY_MAX_MS,
+    STREAM_RETRY_BASE_MS * 2 ** Math.min(safeAttempt, 6),
+  );
+  const serverWait =
+    retryAfterMs && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? Math.min(retryAfterMs, STREAM_RETRY_MAX_DELAY_MS)
+      : 0;
+  return Math.max(backoff, serverWait);
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds * 1000);
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  return null;
+}
+
+/** Map a stream response/network failure to one clear, non-retrying message. */
+export function classifyStreamFailure(
+  status: number | null,
+  payload: unknown,
+  retryAfterHeader?: string | null,
+): StreamFailure {
+  const record =
+    payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  const nestedError =
+    record.error && typeof record.error === 'object'
+      ? (record.error as Record<string, unknown>)
+      : null;
+  const detail =
+    record.detail && typeof record.detail === 'object'
+      ? (record.detail as Record<string, unknown>)
+      : null;
+  const code =
+    (typeof nestedError?.code === 'string' && nestedError.code) ||
+    (typeof record.code === 'string' && record.code) ||
+    (typeof detail?.code === 'string' && detail.code) ||
+    (status === null ? 'stream_unreachable' : `http_${status}`);
+  const retryAfterMs = parseRetryAfter(retryAfterHeader ?? null);
+  if (status === 429 || code === 'live_view_busy') {
+    return {
+      code,
+      status: status ?? 429,
+      retryable: true,
+      retryAfterMs,
+      message: 'The single live view is busy. Waiting before trying again.',
+    };
+  }
+  if (status === 401) {
+    return {
+      code,
+      status,
+      retryable: false,
+      retryAfterMs: null,
+      message:
+        'Core did not authorize the live desktop view (HTTP 401). Check your Niblit sign-in, then press Retry.',
+    };
+  }
+  if (status === 403) {
+    return {
+      code,
+      status,
+      retryable: false,
+      retryAfterMs: null,
+      message:
+        'Core refused the live desktop view (HTTP 403). Check local access and security settings, then press Retry.',
+    };
+  }
+  if (status === 503) {
+    return {
+      code,
+      status,
+      retryable: false,
+      retryAfterMs: null,
+      message:
+        'Core or Desktop Commander is not ready for the live view (HTTP 503). Check the services, then press Retry.',
+    };
+  }
+  if (status === null) {
+    return {
+      code,
+      status: null,
+      retryable: true,
+      retryAfterMs: null,
+      message: 'Live desktop stream is not reachable. Retrying with backoff.',
+    };
+  }
+  return {
+    code,
+    status,
+    retryable: false,
+    retryAfterMs: null,
+    message: `Live desktop view stopped (HTTP ${status}). Press Retry to reconnect.`,
+  };
+}
 
 export interface ControlRefusal {
   action: string;
@@ -210,9 +327,15 @@ export interface LiveDesktopContextValue {
   streamUrl: string;
   /** Last refusal from a control call, with its code. Null after a success. */
   controlRefusal: ControlRefusal | null;
+  /** Single stream failure shown with one Retry action. Null when streaming. */
+  streamFailure: StreamFailure | null;
   toggleLive: () => void;
   refreshStream: (reason?: string) => void;
-  /** Ask the stream route why it refused, and put that reason in the status. */
+  /** Retry the live stream now and clear the error banner. */
+  retryStream: () => void;
+  /** Called when the <img> stream loads; clears any old failure and backoff. */
+  noteStreamLoaded: () => void;
+  /** Ask the stream route why it refused, apply backoff, and avoid hammering. */
   reportStreamRefusal: () => Promise<void>;
   syncOverlayState: () => Promise<void>;
   setRemoteOverlay: (patch: {
@@ -286,8 +409,10 @@ const LiveDesktopContext = createContext<LiveDesktopContextValue | null>(null);
 
 export function LiveDesktopProvider({ children }: { children: ReactNode }) {
   const [live, setLive] = useState(false);
-  const [keepInFront, setKeepInFront] = useState(true);
-  const [stayOnFeed, setStayOnFeed] = useState(true);
+  // Defaults let the user minimize Niblit and work in other apps while the
+  // view stays live. Both toggles are opt-in.
+  const [keepInFront, setKeepInFront] = useState(false);
+  const [stayOnFeed, setStayOnFeed] = useState(false);
   const [borderOverlay, setBorderOverlay] = useState(true);
   const [directKeys, setDirectKeys] = useState(true);
   const [overlayMode, setOverlayMode] = useState<OverlayMode>('pip');
@@ -299,14 +424,17 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
   const [showPanel, setShowPanel] = useState(false);
   const [monitors, setMonitors] = useState<MonitorInfo[]>(DEFAULT_MONITORS);
   const [monitor, setMonitor] = useState(0);
-  const [fps, setFps] = useState(6);
+  const [fps, setFps] = useState(60);
   const [action, setAction] = useState('touch.auto');
   const [textInput, setTextInput] = useState('');
   const [status, setStatus] = useState('Tap "Start Live" to stream your desktop.');
   const [controlRefusal, setControlRefusal] = useState<ControlRefusal | null>(null);
+  const [streamFailure, setStreamFailure] = useState<StreamFailure | null>(null);
   const [streamNonce, setStreamNonce] = useState(0);
+  const streamFailureRef = useRef<StreamFailure | null>(null);
+  const streamRetryAttemptRef = useRef(0);
+  const streamRetryTimerRef = useRef<number | null>(null);
   const liveRef = useRef(live);
-  const keepInFrontRef = useRef(keepInFront);
   const stayOnFeedRef = useRef(stayOnFeed);
   const monitorRef = useRef(monitor);
   const fpsRef = useRef(fps);
@@ -321,12 +449,11 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     liveRef.current = live;
-    keepInFrontRef.current = keepInFront;
     stayOnFeedRef.current = stayOnFeed;
     monitorRef.current = monitor;
     fpsRef.current = fps;
     viewportTransformRef.current = viewportTransform;
-  }, [live, keepInFront, stayOnFeed, monitor, fps, viewportTransform]);
+  }, [live, stayOnFeed, monitor, fps, viewportTransform]);
 
   useEffect(() => {
     fetch(apiUrl('/api/ndc/live/state'))
@@ -347,19 +474,68 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
     };
   }, [live, keepInFront]);
 
-  const toggleLive = useCallback(() => {
-    setLive((prev) => {
-      if (!prev) setStreamNonce(Date.now());
-      return !prev;
-    });
+  const clearStreamRetryTimer = useCallback(() => {
+    if (typeof window !== 'undefined' && streamRetryTimerRef.current !== null) {
+      window.clearTimeout(streamRetryTimerRef.current);
+    }
+    streamRetryTimerRef.current = null;
   }, []);
 
-  const refreshStream = useCallback((reason = 'Updated') => {
+  const clearStreamFailure = useCallback(() => {
+    clearStreamRetryTimer();
+    streamFailureRef.current = null;
+    streamRetryAttemptRef.current = 0;
+    setStreamFailure(null);
+  }, [clearStreamRetryTimer]);
+
+  const scheduleStreamRetry = useCallback(
+    (delayMs: number) => {
+      if (typeof window === 'undefined' || !liveRef.current) return;
+      clearStreamRetryTimer();
+      streamRetryTimerRef.current = window.setTimeout(() => {
+        streamRetryTimerRef.current = null;
+        if (!liveRef.current) return;
+        setStreamNonce(Date.now());
+      }, delayMs);
+    },
+    [clearStreamRetryTimer],
+  );
+
+  const toggleLive = useCallback(() => {
+    const next = !liveRef.current;
+    if (next) {
+      clearStreamFailure();
+      setStreamNonce(Date.now());
+    }
+    setLive(next);
+  }, [clearStreamFailure]);
+
+  const refreshStream = useCallback(
+    (reason = 'Updated') => {
+      clearStreamFailure();
+      setStreamNonce(Date.now());
+      if (liveRef.current) {
+        setStatus(`Live stream refreshed (${reason})`);
+      }
+    },
+    [clearStreamFailure],
+  );
+
+  const retryStream = useCallback(() => {
+    clearStreamFailure();
     setStreamNonce(Date.now());
     if (liveRef.current) {
-      setStatus(`Live stream refreshed (${reason})`);
+      setStatus('Retrying live desktop stream…');
     }
-  }, []);
+  }, [clearStreamFailure]);
+
+  const noteStreamLoaded = useCallback(() => {
+    const hadFailure = streamFailureRef.current !== null;
+    clearStreamFailure();
+    if (hadFailure && liveRef.current) {
+      setStatus('Live desktop stream connected');
+    }
+  }, [clearStreamFailure]);
 
   const syncOverlayState = useCallback(async () => {
     try {
@@ -503,39 +679,56 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
     [leaseBody],
   );
 
+  const acquireLease = useCallback(async () => {
+    try {
+      const { ok, status, data } = await postLease('acquire');
+      const lease = data?.lease;
+      if (ok && lease?.lease_id) {
+        leaseRef.current = {
+          lease_id: lease.lease_id,
+          holder_id: lease.holder_id,
+          session_label: lease.session_label,
+        };
+        setLeaseId(lease.lease_id);
+        setStatus(`Control lease ${lease.lease_id}`);
+        return leaseRef.current;
+      }
+      leaseRef.current = null;
+      setLeaseId(null);
+      const code =
+        (typeof data?.detail?.code === 'string' && data.detail.code) ||
+        (typeof data?.detail === 'string' && data.detail) ||
+        `HTTP ${status}`;
+      setStatus(`Control lease refused [${code}]`);
+    } catch {
+      leaseRef.current = null;
+      setLeaseId(null);
+    }
+    return null;
+  }, [postLease]);
+
   useEffect(() => {
     if (!live) return;
     let cancelled = false;
     let timer: number | null = null;
 
     const acquire = async () => {
-      try {
-        const { ok, status, data } = await postLease('acquire');
-        if (cancelled) return;
-        const lease = data?.lease;
-        if (ok && lease?.lease_id) {
-          leaseRef.current = {
+      const lease = await acquireLease();
+      if (cancelled && lease) {
+        // The view was paused while the acquire was in flight: give it back.
+        void fetch(apiUrl('/api/ndc/live/lease'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'release',
+            reason: 'disconnect',
             lease_id: lease.lease_id,
             holder_id: lease.holder_id,
             session_label: lease.session_label,
-          };
-          setLeaseId(lease.lease_id);
-          setStatus(`Control lease ${lease.lease_id}`);
-          return;
-        }
-        leaseRef.current = null;
-        setLeaseId(null);
-        const code =
-          (typeof data?.detail?.code === 'string' && data.detail.code) ||
-          (typeof data?.detail === 'string' && data.detail) ||
-          `HTTP ${status}`;
-        setStatus(`Control lease refused [${code}]`);
-      } catch {
-        if (!cancelled) {
-          leaseRef.current = null;
-          setLeaseId(null);
-        }
+          }),
+        }).catch(() => undefined);
       }
+      return lease;
     };
 
     const beat = async () => {
@@ -557,6 +750,11 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
         // Keep the timer alive; the next beat tries again.
       }
     };
+    const onVisible = () => {
+      // Timers can be throttled while the window is minimized. Beat at once
+      // when the view comes back so the lease is live before the next action.
+      if (document.visibilityState === 'visible') void beat();
+    };
 
     setChannelTransport(LIVE_STREAM_TRANSPORT);
     setChannelConnected(true);
@@ -565,11 +763,15 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       timer = window.setInterval(() => {
         void beat();
       }, LEASE_HEARTBEAT_MS);
+      document.addEventListener('visibilitychange', onVisible);
     }
 
     return () => {
       cancelled = true;
       if (timer !== null && typeof window !== 'undefined') window.clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible);
+      }
       setChannelConnected(false);
       setChannelTransport('http-fallback');
       const cur = leaseRef.current;
@@ -590,17 +792,21 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
         }).catch(() => undefined);
       }
     };
-  }, [live, postLease]);
+  }, [live, postLease, acquireLease]);
 
   useEffect(() => {
     void syncOverlayState();
   }, [syncOverlayState]);
 
   useEffect(() => {
-    if (!live) return;
+    if (!live) {
+      clearStreamFailure();
+      return;
+    }
+    clearStreamFailure();
     setStreamNonce(Date.now());
     void syncOverlayState();
-  }, [live, monitor, fps, syncOverlayState]);
+  }, [live, monitor, fps, syncOverlayState, clearStreamFailure]);
 
   const sendControl = useCallback(
     async (
@@ -608,75 +814,92 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       params: Record<string, unknown> = {},
       focusTarget?: HTMLElement | null,
     ): Promise<ControlOutcome> => {
-      const lease = leaseRef.current;
-      try {
-        const r = await fetch(apiUrl('/api/ndc/live/control'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: act,
-            params,
-            ...(lease
-              ? { lease_id: lease.lease_id, holder_id: lease.holder_id, session_label: lease.session_label }
-              : {}),
-          }),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          const code =
-            (typeof data?.code === 'string' && data.code) ||
-            (typeof data?.error?.code === 'string' && data.error.code) ||
-            (typeof data?.detail?.code === 'string' && data.detail.code) ||
-            `HTTP ${r.status}`;
-          const message =
-            (typeof data?.message === 'string' && data.message) ||
-            (typeof data?.error?.message === 'string' && data.error.message) ||
-            (typeof data?.detail?.message === 'string' && data.detail.message) ||
-            (typeof data?.detail === 'string' ? data.detail : undefined) ||
-            code;
-          setControlRefusal({ action: act, code, message });
-          setStatus(`Refused ${act} [${code}]`);
+      const postControl = async (): Promise<ControlOutcome & { status?: number }> => {
+        const lease = leaseRef.current;
+        try {
+          const r = await fetch(apiUrl('/api/ndc/live/control'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: act,
+              params,
+              ...(lease
+                ? { lease_id: lease.lease_id, holder_id: lease.holder_id, session_label: lease.session_label }
+                : {}),
+            }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            const code =
+              (typeof data?.code === 'string' && data.code) ||
+              (typeof data?.error?.code === 'string' && data.error.code) ||
+              (typeof data?.detail?.code === 'string' && data.detail.code) ||
+              `HTTP ${r.status}`;
+            const message =
+              (typeof data?.message === 'string' && data.message) ||
+              (typeof data?.error?.message === 'string' && data.error.message) ||
+              (typeof data?.detail?.message === 'string' && data.detail.message) ||
+              (typeof data?.detail === 'string' ? data.detail : undefined) ||
+              code;
+            setControlRefusal({ action: act, code, message });
+            setStatus(`Refused ${act} [${code}]`);
+            setLastChannelEvent({
+              type: 'control.ack',
+              control: { action: act, status: 'refused' },
+              transport: LIVE_STREAM_TRANSPORT,
+              timestamp: Date.now(),
+            });
+            return { accepted: false, code, status: r.status };
+          }
+          // A 2xx is not a success. ok:false or verified:false means the effect
+          // was not observed, and the UI must not call that "sent".
+          if (data?.ok === false || data?.verified === false) {
+            const code =
+              (typeof data?.code === 'string' && data.code) ||
+              (typeof data?.error?.code === 'string' && data.error.code) ||
+              'not_verified';
+            setControlRefusal({ action: act, code, message: `Not observed [${code}]` });
+            setStatus(`Not observed ${act} [${code}]`);
+            return { accepted: false, code, verified: false, status: r.status };
+          }
+          setControlRefusal(null);
           setLastChannelEvent({
             type: 'control.ack',
-            control: { action: act, status: 'refused' },
+            control: { action: act, status: typeof data?.status === 'string' ? data.status : 'ok' },
             transport: LIVE_STREAM_TRANSPORT,
             timestamp: Date.now(),
           });
-          return { accepted: false, code };
+          // Stay on Feed is opt-in. When it is off, nothing re-focuses or
+          // re-pins the Niblit window after a control, so the user can keep
+          // working in another app or keep Niblit minimized.
+          if (stayOnFeedRef.current && liveRef.current) {
+            focusTarget?.focus({ preventScroll: true });
+          }
+          const observed = typeof data?.verified === 'boolean' ? data.verified : undefined;
+          setStatus(`Sent ${act} (${observed === true ? 'verified' : 'done'})`);
+          return { accepted: true, verified: observed, status: r.status };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Control failed';
+          setControlRefusal({ action: act, code: 'network', message });
+          setStatus(message);
+          return { accepted: false, code: 'network' };
         }
-        // A 2xx is not a success. ok:false or verified:false means the effect
-        // was not observed, and the UI must not call that "sent".
-        if (data?.ok === false || data?.verified === false) {
-          const code =
-            (typeof data?.code === 'string' && data.code) ||
-            (typeof data?.error?.code === 'string' && data.error.code) ||
-            'not_verified';
-          setControlRefusal({ action: act, code, message: `Not observed [${code}]` });
-          setStatus(`Not observed ${act} [${code}]`);
-          return { accepted: false, code, verified: false };
-        }
-        setControlRefusal(null);
-        setLastChannelEvent({
-          type: 'control.ack',
-          control: { action: act, status: typeof data?.status === 'string' ? data.status : 'ok' },
-          transport: LIVE_STREAM_TRANSPORT,
-          timestamp: Date.now(),
-        });
-        if (stayOnFeedRef.current && keepInFrontRef.current && liveRef.current) {
-          void setWindowAlwaysOnTop(true);
-          focusTarget?.focus({ preventScroll: true });
-        }
-        const observed = typeof data?.verified === 'boolean' ? data.verified : undefined;
-        setStatus(`Sent ${act} (${observed === true ? 'verified' : 'done'})`);
-        return { accepted: true, verified: observed };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Control failed';
-        setControlRefusal({ action: act, code: 'network', message });
-        setStatus(message);
-        return { accepted: false, code: 'network' };
+      };
+
+      let outcome = await postControl();
+      if (
+        !outcome.accepted &&
+        liveRef.current &&
+        (outcome.code === 'lease_required' || outcome.code === 'lease_mismatch')
+      ) {
+        // A minimized page can have throttled heartbeats, so the lease may have
+        // expired while the view was hidden. Take a fresh lease and retry once.
+        const fresh = await acquireLease();
+        if (fresh) outcome = await postControl();
       }
+      return { accepted: outcome.accepted, code: outcome.code, verified: outcome.verified };
     },
-    [],
+    [acquireLease],
   );
 
   const mapClientToScreen = useCallback(
@@ -719,7 +942,8 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
 
   const streamUrl = live
     ? apiUrl(
-        `/api/ndc/live/stream?monitor=${monitor}&fps=${fps}&max_width=1280&quality=65` +
+        `/api/ndc/live/stream?monitor=${monitor}&fps=${fps}` +
+          `&max_width=${LIVE_STREAM_MAX_WIDTH}&quality=${LIVE_STREAM_QUALITY}` +
           `&holder_id=${encodeURIComponent(holderIdRef.current)}` +
           `&session_label=${encodeURIComponent(sessionLabelRef.current)}&_t=${streamNonce}`,
       )
@@ -741,22 +965,52 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
         headers: { Accept: 'application/json' },
       });
       const contentType = response.headers.get('content-type') || '';
-      if (response.ok && !contentType.includes('json')) return;
+      if (response.ok && !contentType.includes('json')) {
+        // Backend already returns 200: clear the error and reconnect once with
+        // backoff instead of hammering the single view slot.
+        clearStreamRetryTimer();
+        streamFailureRef.current = null;
+        setStreamFailure(null);
+        const delay = nextStreamRetryDelay(streamRetryAttemptRef.current);
+        streamRetryAttemptRef.current += 1;
+        if (liveRef.current) {
+          setStatus('Live stream is available. Reconnecting…');
+          scheduleStreamRetry(delay);
+        }
+        return;
+      }
       const data = await response.json().catch(() => null);
-      const message =
-        (typeof data?.error?.message === 'string' && data.error.message) ||
-        (typeof data?.message === 'string' && data.message) ||
-        (typeof data?.detail?.message === 'string' && data.detail.message) ||
-        (typeof data?.detail === 'string' && data.detail) ||
-        `HTTP ${response.status}`;
-      setStatus(`Live stream stopped: ${message}`);
-    } catch {
-      // An abort or a closed socket here means the stream was not refusing.
+      const failure = classifyStreamFailure(
+        response.status,
+        data,
+        response.headers.get('retry-after'),
+      );
+      streamFailureRef.current = failure;
+      setStreamFailure(failure);
+      if (failure.retryable) {
+        const delay = nextStreamRetryDelay(streamRetryAttemptRef.current, failure.retryAfterMs);
+        streamRetryAttemptRef.current += 1;
+        setStatus(`${failure.message} Retrying in ${Math.ceil(delay / 1000)}s.`);
+        scheduleStreamRetry(delay);
+      } else {
+        clearStreamRetryTimer();
+        setStatus(failure.message);
+      }
+    } catch (err) {
+      // A deliberate probe abort (timeout/cleanup) is not a refusal.
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const failure = classifyStreamFailure(null, null, null);
+      streamFailureRef.current = failure;
+      setStreamFailure(failure);
+      const delay = nextStreamRetryDelay(streamRetryAttemptRef.current);
+      streamRetryAttemptRef.current += 1;
+      setStatus(`${failure.message} Retrying in ${Math.ceil(delay / 1000)}s.`);
+      scheduleStreamRetry(delay);
     } finally {
       window.clearTimeout(timer);
       controller.abort();
     }
-  }, [streamUrl]);
+  }, [streamUrl, clearStreamRetryTimer, scheduleStreamRetry]);
 
   const value = useMemo<LiveDesktopContextValue>(
     () => ({
@@ -789,8 +1043,11 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       streamNonce,
       streamUrl,
       controlRefusal,
+      streamFailure,
       toggleLive,
       refreshStream,
+      retryStream,
+      noteStreamLoaded,
       reportStreamRefusal,
       syncOverlayState,
       setRemoteOverlay,
@@ -833,8 +1090,11 @@ export function LiveDesktopProvider({ children }: { children: ReactNode }) {
       streamNonce,
       streamUrl,
       controlRefusal,
+      streamFailure,
       toggleLive,
       refreshStream,
+      retryStream,
+      noteStreamLoaded,
       reportStreamRefusal,
       syncOverlayState,
       setRemoteOverlay,

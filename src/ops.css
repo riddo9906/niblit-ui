@@ -204,3 +204,22 @@
   .md-field { grid-template-columns: 1fr; gap: 4px; }
   .md-account { width: 100%; justify-content: flex-start; }
 }
+
+
+/* Market desk tab: one Core-hosted desk, full height, no second copy. */
+.market-desk-page { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.market-desk-frame { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.market-desk-frame__bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface2, var(--surface3)); }
+.market-desk-frame__dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: var(--warn, #f59e0b); }
+.market-desk-frame__dot--ok { background: var(--ok, #22c55e); }
+.market-desk-frame__dot--danger { background: var(--danger, #ef4444); }
+.market-desk-frame__account { font: 600 12px var(--mono); color: var(--text); white-space: nowrap; }
+.market-desk-frame__note { flex: 1 1 320px; min-width: 0; font-size: 11.5px; line-height: 1.45; color: var(--text-dim); }
+.market-desk-frame__actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.market-desk-frame__actions .ops-btn { text-decoration: none; }
+.market-desk-frame__error { margin: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--danger, #ef4444); color: var(--danger, #ef4444); font-size: 12px; }
+.market-desk-frame__frame { width: 100%; height: clamp(560px, 76vh, 1100px); border: 1px solid var(--border); border-radius: 14px; background: #060a18; }
+@media (max-width: 720px) {
+  .market-desk-frame__frame { height: 78vh; }
+  .market-desk-frame__account { white-space: normal; }
+}

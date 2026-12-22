@@ -29,6 +29,8 @@ export interface OllamaRuntimeOptions {
   model: string;
   keepAlive: string;
   numCtx: number;
+  /** Ollama only: how many layers go on the GPU. 0 runs on the CPU. */
+  numGpu?: number | null;
   temperature: number;
   formatMode: 'text' | 'json' | 'schema';
   jsonSchemaText: string;

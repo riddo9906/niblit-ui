@@ -1,0 +1,114 @@
+{
+  "schema": "niblit.spatial.floorplan/1",
+  "captured_at": "2026-12-14T23:24:32.284Z",
+  "viewport": {
+    "width": 1582,
+    "height": 904,
+    "device_pixel_ratio": 1
+  },
+  "origin": {
+    "x": 0,
+    "y": 0
+  },
+  "pixels_per_metre": 60,
+  "regions": [
+    {
+      "id": "shell",
+      "label": "Application shell",
+      "role": "shell",
+      "selector": ".app-shell",
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "w": 1582,
+        "h": 904
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    },
+    {
+      "id": "header",
+      "label": "Header bar",
+      "role": "chrome",
+      "selector": ".header-bar",
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "w": 1582,
+        "h": 56
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    },
+    {
+      "id": "rail",
+      "label": "Navigation rail",
+      "role": "rail",
+      "selector": ".side-nav",
+      "rect": {
+        "x": 0,
+        "y": 56,
+        "w": 232,
+        "h": 812
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    },
+    {
+      "id": "open_tab",
+      "label": "Open workspace tab",
+      "role": "tab",
+      "selector": ".nav-item--active",
+      "rect": {
+        "x": 10,
+        "y": 1034.09,
+        "w": 205,
+        "h": 45.59
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    },
+    {
+      "id": "content",
+      "label": "Workspace content",
+      "role": "content",
+      "selector": ".workspace",
+      "rect": {
+        "x": 233,
+        "y": 56,
+        "w": 1008,
+        "h": 812
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    },
+    {
+      "id": "inspector",
+      "label": "System inspector panel",
+      "role": "panel",
+      "selector": ".context-panel--inspector",
+      "rect": {
+        "x": 1242,
+        "y": 56,
+        "w": 340,
+        "h": 812
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    },
+    {
+      "id": "footer",
+      "label": "Status bar",
+      "role": "chrome",
+      "selector": ".status-bar",
+      "rect": {
+        "x": 0,
+        "y": 868,
+        "w": 1582,
+        "h": 36
+      },
+      "present": true,
+      "source": "getBoundingClientRect"
+    }
+  ]
+}

@@ -10,6 +10,7 @@ import {
   type ModelProviderEntry,
   type ModelProviders,
   type NativeModelProfile,
+  deleteMemoryRecord,
   sendChat,
   sendChatStream,
   researchReceipt,
@@ -22,6 +23,7 @@ import { StatusDot, statusKind } from '../components/ui/StatusDot';
 import { type ChatAttachment, indexAttachment, documentContext } from '../services/attachmentsApi';
 import { approveAgentTool, fetchAgentToolCatalog, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
 import OllamaAgenticWorkspace from '../components/OllamaAgenticWorkspace';
+import { runLocalTask, useLocalRuntime } from '../state/localRuntimeStore';
 import ChatMarkdown from '../components/chat/ChatMarkdown';
 import ArtifactCard, { type ArtifactRef } from '../components/chat/ArtifactCard';
 
@@ -35,6 +37,8 @@ interface ChatMessage {
   streaming?: boolean;
   attachments?: ChatAttachment[];
   toolTrace?: AgentToolTrace[];
+  workCycle?: Record<string, unknown> | null;
+  savedMemory?: { record_id?: string; kind?: string; label?: string };
   artifact?: ArtifactRef;
 }
 
@@ -72,6 +76,44 @@ function modelLabel(model: string | null | undefined): string {
   const clean = model.trim().replace(/\.gguf$/i, '');
   if (clean.length <= 34) return clean;
   return `${clean.slice(0, 21)}…${clean.slice(-10)}`;
+}
+
+/** Split a reply into the answer and the source list Core appended to it. */
+function splitRetrievedSources(text: string): { body: string; sources: string[] } {
+  const markers = ['\n\nRetrieved evidence (not automatic factual verification):',
+                   '\n\nRetrieved sources:'];
+  let cut = -1;
+  for (const marker of markers) {
+    const index = text.indexOf(marker);
+    if (index !== -1 && (cut === -1 || index < cut)) cut = index;
+  }
+  if (cut === -1) return { body: text, sources: [] };
+  const body = text.slice(0, cut).trimEnd();
+  const sources = text.slice(cut)
+    .split('\n')
+    .map((line) => line.replace(/^Retrieved (evidence[^:]*|sources):\s*/, '').trim())
+    .filter((line) => line.length > 0 && !line.startsWith('Retrieved '));
+  return { body, sources: Array.from(new Set(sources)) };
+}
+
+/** A reply body with its retrieved sources folded away until asked for. */
+function AssistantBody({ text }: { text: string }) {
+  const { body, sources } = splitRetrievedSources(text);
+  return (
+    <>
+      <ChatMarkdown text={body} />
+      {sources.length > 0 && (
+        <details className="chat-sources">
+          <summary>Sources · {sources.length}</summary>
+          <ul className="chat-sources__list">
+            {sources.map((source) => (
+              <li key={source}><code>{source}</code></li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
+  );
 }
 
 /** One calm mark per model family: the first letter of the reported id. */
@@ -115,6 +157,7 @@ function deriveActivity(
 
 export default function ChatPage() {
   const preferences = usePreferences();
+  const localRuntime = useLocalRuntime();
   const [searchParams] = useSearchParams();
   const { events, layerStatus } = useRuntimeStore();
   const [input, setInput] = useState('');
@@ -309,6 +352,16 @@ export default function ChatPage() {
    * A provider that really yields chunks produces many `onToken` calls; the
    * governed pipeline produces exactly one (final) delta and the strip says so.
    */
+  async function removeSavedMemory(messageId: string, recordId: string) {
+    try {
+      await deleteMemoryRecord(recordId);
+      setMessages(current => current.map(message => message.id === messageId
+        ? { ...message, savedMemory: undefined } : message));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Memory delete failed');
+    }
+  }
+
   async function runStreamedChat(text: string, assistantId: string, signal: AbortSignal, documents: ChatAttachment[]) {
     const requestId = crypto.randomUUID();
     let accumulated = '';
@@ -348,6 +401,15 @@ export default function ChatPage() {
     );
     // Preserve partial text on a stop; say so instead of inventing a reply.
     updateAssistantText(assistantId, accumulated || (done.cancelled ? '[stopped]' : '[no response]'), false);
+    if (done.toolTrace?.length || done.workCycle) {
+      setMessages(current => current.map(message => message.id === assistantId
+        ? {
+            ...message,
+            ...(done.toolTrace?.length ? { toolTrace: done.toolTrace } : {}),
+            ...(done.workCycle ? { workCycle: done.workCycle } : {}),
+          }
+        : message));
+    }
   }
 
   async function runRuntimeChat(text: string, assistantId: string, signal: AbortSignal, documents: ChatAttachment[]) {
@@ -369,9 +431,13 @@ export default function ChatPage() {
     const cost = response.estimated_cost_usd;
     const usage = cost != null ? `\n\nAPI usage: ${response.usage?.input_tokens ?? '?'} input / ${response.usage?.output_tokens ?? '?'} output tokens (including reasoning). Estimated model charge: $${cost.toFixed(4)}.` : '';
     updateAssistantText(assistantId, (response.reply || response.error || '[no response]') + (citations ? `\n\nDocument excerpts: ${citations}` : '') + usage, false);
-    if (response.tool_trace?.length) {
+    if (response.tool_trace?.length || response.saved_memory?.record_id) {
       setMessages(current => current.map(message => message.id === assistantId
-        ? { ...message, toolTrace: response.tool_trace }
+        ? {
+            ...message,
+            ...(response.tool_trace?.length ? { toolTrace: response.tool_trace } : {}),
+            ...(response.saved_memory?.record_id ? { savedMemory: response.saved_memory } : {}),
+          }
         : message));
     }
     if (response.artifact) {
@@ -437,7 +503,8 @@ export default function ChatPage() {
     updateAssistantText(assistantId, result.text || '[no response]', false);
     setMessages(current => current.map(message =>
       message.id === assistantId
-        ? { ...message, toolTrace: result.tool_trace, streaming: false }
+        ? { ...message, toolTrace: result.tool_trace, streaming: false,
+            ...(result.saved_memory?.record_id ? { savedMemory: result.saved_memory } : {}) }
         : message,
     ));
   }
@@ -564,6 +631,57 @@ export default function ChatPage() {
         if (researchRef.current?.assistantId === assistantId) researchRef.current = null;
       }
       if (selectedModel.startsWith('openai/')) void refreshBudget();
+    }
+  }
+
+  /** Send the composer text to the local engine: one model, or the swarm when it
+   * is on. It lands in the same log, beside the governed Send button. */
+  async function onSendStream() {
+    const text = input.trim();
+    if (!text || busy || localRuntime.streaming) return;
+    setInput('');
+    setError('');
+    const assistantId = `a-local-${Date.now()}`;
+    setMessages((current) => [
+      ...current,
+      { id: `u-local-${Date.now()}`, role: 'user', text, ts: now() },
+      {
+        id: assistantId,
+        role: 'assistant',
+        text: '',
+        ts: now(),
+        streaming: true,
+        model: localRuntime.swarm.enabled ? 'local swarm' : localRuntime.runtime.model || null,
+      },
+    ]);
+    let buffered = '';
+    try {
+      const result = await runLocalTask(text, (delta) => {
+        buffered += delta.content;
+        updateAssistantText(assistantId, buffered, true);
+      });
+      setMessages((current) =>
+        current.map((entry) =>
+          entry.id === assistantId
+            ? {
+                ...entry,
+                text: result.text || buffered || '[the local model returned no text]',
+                streaming: false,
+                model: result.model,
+              }
+            : entry,
+        ),
+      );
+    } catch (streamError) {
+      const message = streamError instanceof Error ? streamError.message : String(streamError);
+      setError(message);
+      setMessages((current) =>
+        current.map((entry) =>
+          entry.id === assistantId
+            ? { ...entry, streaming: false, text: entry.text || message }
+            : entry,
+        ),
+      );
     }
   }
 
@@ -714,6 +832,345 @@ export default function ChatPage() {
     return badges;
   })();
 
+  const codingTraceExtra = (
+    <>
+      <details className="chat-tool-trace chat-agent-catalog">
+        <summary>
+          Agent capabilities · {agentCatalog ? agentCatalog.registry_ready ? `${agentCatalog.tool_count} tools` : 'registry initializes on first agent request' : agentCatalogError ? 'unavailable' : 'loading'}
+          {agentCatalog ? ` · ${agentCatalog.skills.count} skills` : ''}
+        </summary>
+        {agentCatalogError && <p className="chat-tool-trace__error">{agentCatalogError}</p>}
+        {agentCatalog && !agentCatalog.registry_ready && (
+          <p>The capability list becomes available after Core initializes the governed agent registry. A catalogue read does not start or modify Core.</p>
+        )}
+        {agentCatalog && agentCatalog.registry_ready && (
+          <div className="chat-tool-trace__items">
+            <section className="chat-tool-trace__item">
+              <strong>MCP providers</strong>
+              {Object.entries(agentCatalog.mcp.servers).map(([name, status]) => (
+                <div key={name} className="chat-tool-trace__heading">
+                  <code>{name}</code>
+                  <span className={'chat-tool-trace__status chat-tool-trace__status--' + (status.available ? 'success' : 'error')}>
+                    {status.available ? 'connected' : 'unavailable'}
+                  </span>
+                </div>
+              ))}
+            </section>
+            <section className="chat-tool-trace__item">
+              <strong>Instruction packs · {agentCatalog.skills.count}</strong>
+              {agentCatalog.skills.skills.map(skill => (
+                <div key={skill.name} className="chat-tool-trace__heading">
+                  <code>{skill.name}</code>
+                  <span className="chat-tool-trace__duration">{skill.source}</span>
+                  <span>{skill.description}</span>
+                </div>
+              ))}
+            </section>
+            <section className="chat-tool-trace__item">
+              <strong>Registered tools · {agentCatalog.tool_count}</strong>
+              {agentCatalog.tools.map(tool => (
+                <div key={tool.name} className="chat-tool-trace__item">
+                  <div className="chat-tool-trace__heading">
+                    <code>{tool.name}</code>
+                    <span className={'chat-tool-trace__status chat-tool-trace__status--' + (tool.available ? 'success' : 'error')}>
+                      {tool.available ? 'available' : 'unavailable'}
+                    </span>
+                    {tool.requires_authorization && <span className="chat-tool-trace__status chat-tool-trace__status--authorization_required">approval required</span>}
+                  </div>
+                  <span>{tool.category} · {tool.risk_class} risk · {tool.side_effect_level}</span>
+                  <p>{tool.description}</p>
+                </div>
+              ))}
+            </section>
+          </div>
+        )}
+      </details>
+
+      {activeToolEvents.length > 0 && (
+        <details className="chat-tool-trace" open>
+          <summary>Live tool execution · {activeToolEvents.length} events</summary>
+          <div className="chat-tool-trace__items">
+            {activeToolEvents.map(event => (
+              <section className="chat-tool-trace__item" key={event.id}>
+                <div className="chat-tool-trace__heading">
+                  <code>{event.tool}</code>
+                  <span className={'chat-tool-trace__status chat-tool-trace__status--' + event.status}>
+                    {event.type.replace('agent.tool.', '')} · {event.status.replace(/_/g, ' ')}
+                  </span>
+                  {event.duration != null && <span className="chat-tool-trace__duration">{event.duration.toFixed(1)} ms</span>}
+                </div>
+              </section>
+            ))}
+          </div>
+        </details>
+      )}
+    </>
+  );
+
+  const codingConversation = (
+    <>
+      <div className="chat-log" ref={logRef} aria-live="polite" onScroll={onLogScroll}>
+        {messages.length === 0 ? (
+          <div className="chat-empty-state">
+            <div className="chat-empty-title">Ask Niblit, inspect the system, or run a task…</div>
+            <div className="chat-empty-subtitle">
+              Messages route through Core governance · Ctrl+K opens the command palette
+            </div>
+            <div className="chat-examples">
+              {examples.map((example) => (
+                <button
+                  key={example}
+                  type="button"
+                  className="chat-example-btn"
+                  onClick={() => useExample(example)}
+                >
+                  {example}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          messages.map((message) => (
+            <article key={message.id} className={`chat-msg chat-msg--${message.role}`}>
+              <header className="chat-msg__header">
+                {message.role === 'assistant' && (
+                  <span
+                    className={cn('chat-msg__avatar', message.streaming ? 'chat-msg__avatar--streaming' : 'chat-msg__avatar--idle')}
+                    aria-hidden="true"
+                  >
+                    {modelGlyph(message.model)}
+                  </span>
+                )}
+                <span
+                  className="chat-msg__role"
+                  title={message.role === 'assistant'
+                    ? message.model || 'This reply did not come from a model (status line, refusal or tool result).'
+                    : undefined}
+                >
+                  {message.role === 'user'
+                    ? 'You'
+                    : message.role === 'system'
+                      ? 'System'
+                      : message.model
+                        ? modelLabel(message.model)
+                        : message.streaming ? 'waiting for the model id…' : 'no model · not a model reply'}
+                </span>
+                {message.attachments?.map((file) => (
+                  <span key={file.name} className="chat-msg__attachment" title={file.name}>
+                    ⎘ {file.name}
+                  </span>
+                ))}
+                <span className="chat-msg__ts">{message.ts}</span>
+                {message.role === 'assistant' && message.streaming && (
+                  <span className="chat-streaming">
+                    <span className="chat-streaming-dot" />
+                    {chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'agent running…' : 'streaming…'}
+                  </span>
+                )}
+              </header>
+              <div className="chat-msg__body">
+                <AssistantBody text={message.text} />
+                {message.streaming ? <span className="chat-cursor">▍</span> : null}
+              </div>
+              {message.savedMemory?.record_id && (
+                <div className="chat-saved-memory">
+                  <span>● {message.savedMemory.kind === 'task_summary' ? 'Summary saved to memory' : 'Saved to memory'}</span>
+                  <button
+                    type="button"
+                    className="chat-saved-memory__delete"
+                    onClick={() => void removeSavedMemory(message.id, message.savedMemory!.record_id!)}
+                  >
+                    Delete from memory
+                  </button>
+                </div>
+              )}
+              {message.artifact && <ArtifactCard artifact={message.artifact} />}
+              {message.workCycle && (
+                <details className="chat-tool-trace">
+                  <summary>
+                    Work cycle · {String(message.workCycle.status ?? 'recorded')}
+                    {message.workCycle.cycles_run != null
+                      ? ` · ${String(message.workCycle.cycles_run)} cycle${String(message.workCycle.cycles_run) === '1' ? '' : 's'}`
+                      : ''}
+                  </summary>
+                  <div className="chat-tool-trace__items">
+                    <section className="chat-tool-trace__item">
+                      <div className="chat-tool-trace__heading">
+                        <code>{String(message.workCycle.task_id ?? message.workCycle.cycle_id ?? 'work task')}</code>
+                        <span className="chat-tool-trace__status">
+                          {String(message.workCycle.task_status ?? message.workCycle.status ?? 'recorded')}
+                        </span>
+                        {message.workCycle.steps_used != null && (
+                          <span className="chat-tool-trace__duration">{String(message.workCycle.steps_used)} steps</span>
+                        )}
+                      </div>
+                      {message.workCycle.stop_reason != null && (
+                        <p>Stop reason: {String(message.workCycle.stop_reason)}</p>
+                      )}
+                      {Array.isArray(message.workCycle.cycle_ids) && message.workCycle.cycle_ids.length > 0 && (
+                        <p>Cycles: {message.workCycle.cycle_ids.map(String).join(', ')}</p>
+                      )}
+                      {message.workCycle.next_step ? (
+                        <p>Next step: {String(message.workCycle.next_step)}</p>
+                      ) : null}
+                    </section>
+                  </div>
+                </details>
+              )}
+              {message.toolTrace && message.toolTrace.length > 0 && (
+                <details className="chat-tool-trace">
+                  <summary>Tool activity · {message.toolTrace.length} call{message.toolTrace.length === 1 ? '' : 's'}</summary>
+                  <div className="chat-tool-trace__items">
+                    {message.toolTrace.map((trace, index) => (
+                      <section className="chat-tool-trace__item" key={trace.tool_call_id || trace.tool + '-' + index}>
+                        <div className="chat-tool-trace__heading">
+                          <code>{trace.tool}</code>
+                          <span className={'chat-tool-trace__status chat-tool-trace__status--' + trace.status}>
+                            {trace.status.replace(/_/g, ' ')}
+                          </span>
+                          {trace.duration_ms != null && <span className="chat-tool-trace__duration">{trace.duration_ms.toFixed(1)} ms</span>}
+                        </div>
+                        {trace.arguments && Object.keys(trace.arguments).length > 0 && (
+                          <pre>{safeToolArguments(trace.arguments)}</pre>
+                        )}
+                        {trace.error && <p className="chat-tool-trace__error">{trace.error}</p>}
+                        {trace.note && <p>{trace.note}</p>}
+                        {trace.status === 'authorization_required' && trace.approval_id && (
+                          <div className="chat-tool-trace__approval">
+                            <span>Core requires your approval before this action can run.</span>
+                            {trace.approval_display && (
+                              <dl className="chat-tool-trace__approval-detail">
+                                <div><dt>Command</dt><dd><code>{trace.approval_display.command}</code></dd></div>
+                                <div><dt>Working folder</dt><dd><code>{trace.approval_display.cwd}</code></dd></div>
+                                <div><dt>Timeout</dt><dd>{String(trace.approval_display.timeout_seconds)} s</dd></div>
+                              </dl>
+                            )}
+                            <button type="button" onClick={() => void approveToolCall(message.id, trace, 'approve_once')}>Approve once</button>
+                            <button type="button" className="chat-tool-trace__deny" onClick={() => void approveToolCall(message.id, trace, 'deny')}>Deny</button>
+                          </div>
+                        )}
+                        {(trace.status === 'expired' || (trace.status === 'error' && /expired/i.test(trace.error || ''))) && (
+                          <div className="chat-tool-trace__approval">
+                            <span>Approval expired; request a fresh one for <code>{trace.tool}</code>.</span>
+                            <button type="button" onClick={() => useExample(`Please request tool approval again for ${trace.tool}`)}>
+                              Request approval again
+                            </button>
+                          </div>
+                        )}
+                        {trace.result !== undefined && (
+                          <pre>{safeToolArguments(trace.result)}</pre>
+                        )}
+                      </section>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </article>
+          ))
+        )}
+      </div>
+
+      {!pinned && (
+        <button
+          type="button"
+          className="chat-jump"
+          onClick={() => {
+            setPinned(true);
+            const log = logRef.current;
+            if (log) log.scrollTop = log.scrollHeight;
+          }}
+        >
+          Jump to latest ↓
+        </button>
+      )}
+
+      {error ? (
+        <div className="chat-error" role="alert">
+          <span aria-hidden="true">×</span> {error}
+        </div>
+      ) : null}
+
+      <div className="chat-composer">
+        {selectedModel.startsWith('openai/') && <p>Paid API model. {apiBudget ? `Niblit budget: $${apiBudget.remaining_usd.toFixed(2)} left · max $${apiBudget.per_request_limit_usd.toFixed(2)} per request · ${apiBudget.max_output_tokens} output tokens.` : 'Budget status unavailable.'} Browser agent sessions and other apps are outside this local budget.</p>}
+        {attachmentBusy && <p role="status">Reading and indexing attachment pages locally…</p>}
+        {activeDocuments.length > 0 && <p>Document context: {activeDocuments.map(file => file.name).join(', ')} · relevant excerpts retrieved for each question. <button type="button" onClick={() => setActiveDocuments([])}>Clear document context</button></p>}
+        {attachments.length > 0 && (
+          <div className="chat-composer__attachments">
+            {attachments.map((file) => (
+              <button
+                key={file.name}
+                type="button"
+                className="chat-attach-chip"
+                title={`${file.pages_indexed} of ${file.page_count} pages indexed${file.truncated ? ' · partial index' : ''}. Click to remove.`}
+                onClick={() => setAttachments((current) => current.filter((item) => item.name !== file.name))}
+              >
+                ⎘ {file.name} · {file.pages_indexed}/{file.page_count} pages{file.truncated ? ' · partial' : ''} ×
+              </button>
+            ))}
+          </div>
+        )}
+        <textarea
+          ref={inputRef}
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (preferences.sendOnEnter && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void onSubmit(event);
+            }
+          }}
+          placeholder="Ask Niblit, inspect the system, or run a task… (Shift+Enter for newline)"
+          disabled={busy}
+          rows={2}
+        />
+        <div className="chat-composer__bar">
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            accept=".pdf,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.csv,.rst,.html,.css,.xml,.yaml,.yml,.log"
+            hidden
+            onChange={(event) => void onAttachFiles(event.target.files)}
+          />
+          <button type="button" className="chat-tool-btn" disabled={busy || attachmentBusy} onClick={() => fileRef.current?.click()}>
+            + Attach
+          </button>
+          <span className="chat-tool-hint">Commands ⌘ Ctrl+K</span>
+          <div className="chat-composer__actions">
+            {busy && (
+              <button type="button" className="chat-stop-btn" onClick={stop}>
+                ■ Stop
+              </button>
+            )}
+            {workspaceMode === 'coding' && (
+              <button
+                type="button"
+                className="chat-stream-btn"
+                onClick={() => void onSendStream()}
+                disabled={!input.trim() || busy || localRuntime.streaming}
+                title={
+                  localRuntime.swarm.enabled
+                    ? 'Stream this prompt through the local model swarm'
+                    : 'Stream this prompt straight from the selected local model'
+                }
+              >
+                {localRuntime.streaming ? 'Streaming…' : 'Send stream ⚡'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="chat-send-btn"
+              onClick={(event) => void onSubmit(event)}
+              disabled={!input.trim() || busy || attachmentBusy}
+            >
+              Send ↑
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+
   return (
     <div className="chat-page">
       <header className="chat-header">
@@ -819,283 +1276,16 @@ export default function ChatPage() {
         {activity.key !== 'idle' && <span className="runtime-strip__pulse" aria-hidden="true" />}
       </div>
 
-      <div className={cn('chat-body', workspaceMode === 'coding' && 'chat-body--with-rail')}>
-      <aside
-        className={cn('chat-rail', workspaceMode !== 'coding' && 'chat-rail--hidden')}
-        aria-hidden={workspaceMode !== 'coding'}
-        aria-label="Agent workspace"
-      >
-        <h2 className="chat-rail__title">Agent workspace</h2>
-      <OllamaAgenticWorkspace />
-
-      <details className="chat-tool-trace chat-agent-catalog">
-        <summary>
-          Agent capabilities · {agentCatalog ? agentCatalog.registry_ready ? `${agentCatalog.tool_count} tools` : 'registry initializes on first agent request' : agentCatalogError ? 'unavailable' : 'loading'}
-          {agentCatalog ? ` · ${agentCatalog.skills.count} skills` : ''}
-        </summary>
-        {agentCatalogError && <p className="chat-tool-trace__error">{agentCatalogError}</p>}
-        {agentCatalog && !agentCatalog.registry_ready && (
-          <p>The capability list becomes available after Core initializes the governed agent registry. A catalogue read does not start or modify Core.</p>
-        )}
-        {agentCatalog && agentCatalog.registry_ready && (
-          <div className="chat-tool-trace__items">
-            <section className="chat-tool-trace__item">
-              <strong>MCP providers</strong>
-              {Object.entries(agentCatalog.mcp.servers).map(([name, status]) => (
-                <div key={name} className="chat-tool-trace__heading">
-                  <code>{name}</code>
-                  <span className={'chat-tool-trace__status chat-tool-trace__status--' + (status.available ? 'success' : 'error')}>
-                    {status.available ? 'connected' : 'unavailable'}
-                  </span>
-                </div>
-              ))}
-            </section>
-            <section className="chat-tool-trace__item">
-              <strong>Instruction packs · {agentCatalog.skills.count}</strong>
-              {agentCatalog.skills.skills.map(skill => (
-                <div key={skill.name} className="chat-tool-trace__heading">
-                  <code>{skill.name}</code>
-                  <span className="chat-tool-trace__duration">{skill.source}</span>
-                  <span>{skill.description}</span>
-                </div>
-              ))}
-            </section>
-            <section className="chat-tool-trace__item">
-              <strong>Registered tools · {agentCatalog.tool_count}</strong>
-              {agentCatalog.tools.map(tool => (
-                <div key={tool.name} className="chat-tool-trace__item">
-                  <div className="chat-tool-trace__heading">
-                    <code>{tool.name}</code>
-                    <span className={'chat-tool-trace__status chat-tool-trace__status--' + (tool.available ? 'success' : 'error')}>
-                      {tool.available ? 'available' : 'unavailable'}
-                    </span>
-                    {tool.requires_authorization && <span className="chat-tool-trace__status chat-tool-trace__status--authorization_required">approval required</span>}
-                  </div>
-                  <span>{tool.category} · {tool.risk_class} risk · {tool.side_effect_level}</span>
-                  <p>{tool.description}</p>
-                </div>
-              ))}
-            </section>
-          </div>
-        )}
-      </details>
-
-      {activeToolEvents.length > 0 && (
-        <details className="chat-tool-trace" open>
-          <summary>Live tool execution · {activeToolEvents.length} events</summary>
-          <div className="chat-tool-trace__items">
-            {activeToolEvents.map(event => (
-              <section className="chat-tool-trace__item" key={event.id}>
-                <div className="chat-tool-trace__heading">
-                  <code>{event.tool}</code>
-                  <span className={'chat-tool-trace__status chat-tool-trace__status--' + event.status}>
-                    {event.type.replace('agent.tool.', '')} · {event.status.replace(/_/g, ' ')}
-                  </span>
-                  {event.duration != null && <span className="chat-tool-trace__duration">{event.duration.toFixed(1)} ms</span>}
-                </div>
-              </section>
-            ))}
-          </div>
-        </details>
-      )}
-
-      </aside>
-      <div className="chat-main">
-      <div className="chat-log" ref={logRef} aria-live="polite" onScroll={onLogScroll}>
-        {messages.length === 0 ? (
-          <div className="chat-empty-state">
-            <div className="chat-empty-title">Ask Niblit, inspect the system, or run a task…</div>
-            <div className="chat-empty-subtitle">
-              Messages route through Core governance · Ctrl+K opens the command palette
-            </div>
-            <div className="chat-examples">
-              {examples.map((example) => (
-                <button
-                  key={example}
-                  type="button"
-                  className="chat-example-btn"
-                  onClick={() => useExample(example)}
-                >
-                  {example}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          messages.map((message) => (
-            <article key={message.id} className={`chat-msg chat-msg--${message.role}`}>
-              <header className="chat-msg__header">
-                {message.role === 'assistant' && (
-                  <span
-                    className={cn('chat-msg__avatar', message.streaming ? 'chat-msg__avatar--streaming' : 'chat-msg__avatar--idle')}
-                    aria-hidden="true"
-                  >
-                    {modelGlyph(message.model)}
-                  </span>
-                )}
-                <span
-                  className="chat-msg__role"
-                  title={message.role === 'assistant'
-                    ? message.model || 'This reply did not come from a model (status line, refusal or tool result).'
-                    : undefined}
-                >
-                  {message.role === 'user'
-                    ? 'You'
-                    : message.role === 'system'
-                      ? 'System'
-                      : message.model
-                        ? modelLabel(message.model)
-                        : message.streaming ? 'waiting for the model id…' : 'no model · not a model reply'}
-                </span>
-                {message.attachments?.map((file) => (
-                  <span key={file.name} className="chat-msg__attachment" title={file.name}>
-                    ⎘ {file.name}
-                  </span>
-                ))}
-                <span className="chat-msg__ts">{message.ts}</span>
-                {message.role === 'assistant' && message.streaming && (
-                  <span className="chat-streaming">
-                    <span className="chat-streaming-dot" />
-                    {chatMode === 'inference' && !selectedModel.startsWith('openai/') ? 'agent running…' : 'streaming…'}
-                  </span>
-                )}
-              </header>
-              <div className="chat-msg__body">
-                <ChatMarkdown text={message.text} />
-                {message.streaming ? <span className="chat-cursor">▍</span> : null}
-              </div>
-              {message.artifact && <ArtifactCard artifact={message.artifact} />}
-              {message.toolTrace && message.toolTrace.length > 0 && (
-                <details className="chat-tool-trace">
-                  <summary>Tool activity · {message.toolTrace.length} call{message.toolTrace.length === 1 ? '' : 's'}</summary>
-                  <div className="chat-tool-trace__items">
-                    {message.toolTrace.map((trace, index) => (
-                      <section className="chat-tool-trace__item" key={trace.tool_call_id || trace.tool + '-' + index}>
-                        <div className="chat-tool-trace__heading">
-                          <code>{trace.tool}</code>
-                          <span className={'chat-tool-trace__status chat-tool-trace__status--' + trace.status}>
-                            {trace.status.replace(/_/g, ' ')}
-                          </span>
-                          {trace.duration_ms != null && <span className="chat-tool-trace__duration">{trace.duration_ms.toFixed(1)} ms</span>}
-                        </div>
-                        {trace.arguments && Object.keys(trace.arguments).length > 0 && (
-                          <pre>{safeToolArguments(trace.arguments)}</pre>
-                        )}
-                        {trace.error && <p className="chat-tool-trace__error">{trace.error}</p>}
-                        {trace.note && <p>{trace.note}</p>}
-                        {trace.status === 'authorization_required' && trace.approval_id && (
-                          <div className="chat-tool-trace__approval">
-                            <span>Core requires your approval before this action can run.</span>
-                            <button type="button" onClick={() => void approveToolCall(message.id, trace, 'approve_once')}>Approve once</button>
-                            <button type="button" className="chat-tool-trace__deny" onClick={() => void approveToolCall(message.id, trace, 'deny')}>Deny</button>
-                          </div>
-                        )}
-                        {(trace.status === 'expired' || (trace.status === 'error' && /expired/i.test(trace.error || ''))) && (
-                          <div className="chat-tool-trace__approval">
-                            <span>Approval expired; request a fresh one for <code>{trace.tool}</code>.</span>
-                            <button type="button" onClick={() => useExample(`Please request tool approval again for ${trace.tool}`)}>
-                              Request approval again
-                            </button>
-                          </div>
-                        )}
-                        {trace.result !== undefined && (
-                          <pre>{safeToolArguments(trace.result)}</pre>
-                        )}
-                      </section>
-                    ))}
-                  </div>
-                </details>
-              )}
-            </article>
-          ))
-        )}
-      </div>
-
-      {!pinned && (
-        <button
-          type="button"
-          className="chat-jump"
-          onClick={() => {
-            setPinned(true);
-            const log = logRef.current;
-            if (log) log.scrollTop = log.scrollHeight;
-          }}
-        >
-          Jump to latest ↓
-        </button>
-      )}
-
-      {error ? (
-        <div className="chat-error" role="alert">
-          <span aria-hidden="true">×</span> {error}
-        </div>
-      ) : null}
-
-      <div className="chat-composer">
-        {selectedModel.startsWith('openai/') && <p>Paid API model. {apiBudget ? `Niblit budget: $${apiBudget.remaining_usd.toFixed(2)} left · max $${apiBudget.per_request_limit_usd.toFixed(2)} per request · ${apiBudget.max_output_tokens} output tokens.` : 'Budget status unavailable.'} Browser agent sessions and other apps are outside this local budget.</p>}
-        {attachmentBusy && <p role="status">Reading and indexing attachment pages locally…</p>}
-        {activeDocuments.length > 0 && <p>Document context: {activeDocuments.map(file => file.name).join(', ')} · relevant excerpts retrieved for each question. <button type="button" onClick={() => setActiveDocuments([])}>Clear document context</button></p>}
-        {attachments.length > 0 && (
-          <div className="chat-composer__attachments">
-            {attachments.map((file) => (
-              <button
-                key={file.name}
-                type="button"
-                className="chat-attach-chip"
-                title={`${file.pages_indexed} of ${file.page_count} pages indexed${file.truncated ? ' · partial index' : ''}. Click to remove.`}
-                onClick={() => setAttachments((current) => current.filter((item) => item.name !== file.name))}
-              >
-                ⎘ {file.name} · {file.pages_indexed}/{file.page_count} pages{file.truncated ? ' · partial' : ''} ×
-              </button>
-            ))}
-          </div>
-        )}
-        <textarea
-          ref={inputRef}
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (preferences.sendOnEnter && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void onSubmit(event);
-            }
-          }}
-          placeholder="Ask Niblit, inspect the system, or run a task… (Shift+Enter for newline)"
-          disabled={busy}
-          rows={2}
+      {workspaceMode === 'coding' ? (
+        <OllamaAgenticWorkspace
+          conversation={<div className="chat-main">{codingConversation}</div>}
+          traceExtra={<>{codingTraceExtra}</>}
         />
-        <div className="chat-composer__bar">
-          <input
-            ref={fileRef}
-            type="file"
-            multiple
-            accept=".pdf,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.csv,.rst,.html,.css,.xml,.yaml,.yml,.log"
-            hidden
-            onChange={(event) => void onAttachFiles(event.target.files)}
-          />
-          <button type="button" className="chat-tool-btn" disabled={busy || attachmentBusy} onClick={() => fileRef.current?.click()}>
-            + Attach
-          </button>
-          <span className="chat-tool-hint">Commands ⌘ Ctrl+K</span>
-          <div className="chat-composer__actions">
-            {busy && (
-              <button type="button" className="chat-stop-btn" onClick={stop}>
-                ■ Stop
-              </button>
-            )}
-            <button
-              type="button"
-              className="chat-send-btn"
-              onClick={(event) => void onSubmit(event)}
-              disabled={!input.trim() || busy || attachmentBusy}
-            >
-              Send ↑
-            </button>
-          </div>
+      ) : (
+        <div className="chat-body">
+          <div className="chat-main">{codingConversation}</div>
         </div>
-      </div>
-      </div>
-      </div>
+      )}
     </div>
   );
 }

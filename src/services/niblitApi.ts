@@ -1,6 +1,7 @@
 import { desktopBinding } from '../runtimeBinding';
 import { API_BASE_URL, apiUrl } from '../config/api';
 import { readPreferences } from '../lib/preferences';
+import type { AgentToolTrace } from './agenticChatApi';
 
 export interface ChatResponse {
   reply: string;
@@ -25,6 +26,8 @@ export interface ChatResponse {
     fallback_reason?: string | null;
   };
   memory_retrieval?: { enabled?: boolean; issues?: string[]; citations?: string[]; reason?: string };
+  saved_memory?: { record_id?: string; kind?: string; label?: string; delete_hint?: string };
+  memory_record_id?: string;
   error?: string;
   request_id?: string;
   tool_trace?: Array<{
@@ -77,9 +80,57 @@ export interface RuntimeStatus {
   [key: string]: unknown;
 }
 
+export const MODEL_LIST_SCHEMA = 'niblit.model-list/1' as const;
+
 export interface ModelInfo {
   id: string;
   object?: string;
+  created?: number;
+  owned_by?: string;
+  availability?: string;
+  source?: string;
+}
+
+export interface CanonicalModelList {
+  schema: typeof MODEL_LIST_SCHEMA;
+  object: 'list';
+  data: ModelInfo[];
+  local_cloud_available?: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Adapter for Core's canonical model-list contract. Invalid payloads fail visibly. */
+export function parseCanonicalModelList(payload: unknown): CanonicalModelList {
+  if (!isRecord(payload)) throw new Error('Core model list response is not an object.');
+  if (payload.schema !== MODEL_LIST_SCHEMA) {
+    throw new Error(`Unexpected model-list schema: ${String(payload.schema ?? 'missing')}`);
+  }
+  if (payload.object !== 'list' || !Array.isArray(payload.data)) {
+    throw new Error('Core model list response has no data array.');
+  }
+  const data: ModelInfo[] = payload.data.map((entry) => {
+    if (!isRecord(entry)) throw new Error('Core model list contains a non-object entry.');
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!id) throw new Error('Core model list contains an entry without an id.');
+    const model: ModelInfo = { id };
+    if (typeof entry.object === 'string') model.object = entry.object;
+    if (typeof entry.created === 'number') model.created = entry.created;
+    if (typeof entry.owned_by === 'string') model.owned_by = entry.owned_by;
+    if (typeof entry.availability === 'string') model.availability = entry.availability;
+    if (typeof entry.source === 'string') model.source = entry.source;
+    return model;
+  });
+  return {
+    schema: MODEL_LIST_SCHEMA,
+    object: 'list',
+    data,
+    ...(typeof payload.local_cloud_available === 'boolean'
+      ? { local_cloud_available: payload.local_cloud_available }
+      : {}),
+  };
 }
 
 export interface NativeModelProfile {
@@ -205,7 +256,16 @@ export async function sendChat(text: string, signal?: AbortSignal, model?: strin
   }
   return { reply: responseText(payload.reply), model:payload.model, assistant:payload.assistant, niblit_model:payload.niblit_model, memory_retrieval:payload.memory_retrieval, document_sources: payload.document_sources,
     artifact: payload.artifact, usage: payload.usage, estimated_cost_usd: payload.estimated_cost_usd,
-    request_id: payload.request_id, tool_trace: payload.tool_trace };
+    request_id: payload.request_id, tool_trace: payload.tool_trace,
+    saved_memory: payload.saved_memory, memory_record_id: payload.memory_record_id };
+}
+
+/** Delete one saved memory record through Core's canonical memory API. */
+export async function deleteMemoryRecord(recordId: string): Promise<{ deleted: boolean; already_absent?: boolean }> {
+  const response = await fetch(apiUrl(`/api/memory/records/${encodeURIComponent(recordId)}`), { method: 'DELETE' });
+  const payload = await response.json() as { deleted?: boolean; already_absent?: boolean; error?: unknown };
+  if (!response.ok) throw new Error(responseText(payload.error) || `HTTP ${response.status}`);
+  return { deleted: payload.deleted === true, already_absent: payload.already_absent };
 }
 
 /** Stream tokens from cloud-server ``POST /v1/chat/completions`` (SSE). */
@@ -344,6 +404,8 @@ export interface ChatStreamDone {
   cancelled?: boolean;
   error?: boolean;
   elapsedMs?: number | null;
+  toolTrace?: AgentToolTrace[];
+  workCycle?: Record<string, unknown> | null;
 }
 
 export interface ChatStreamHandlers {
@@ -427,6 +489,10 @@ export async function sendChatStream(
         cancelled: frame.cancelled === true,
         error: frame.error === true,
         elapsedMs: typeof frame.elapsed_ms === 'number' ? frame.elapsed_ms : null,
+        toolTrace: Array.isArray(frame.tool_trace) ? (frame.tool_trace as AgentToolTrace[]) : undefined,
+        workCycle: frame.work_cycle && typeof frame.work_cycle === 'object'
+          ? (frame.work_cycle as Record<string, unknown>)
+          : null,
       };
       handlers.onDone?.(result);
     }
@@ -451,14 +517,25 @@ export async function sendChatStream(
   return result;
 }
 
+export async function fetchCanonicalModelList(): Promise<CanonicalModelList> {
+  const response = await fetch(apiUrl('/v1/inference/models'), { signal: AbortSignal.timeout(20000) });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const record = isRecord(payload) ? payload : {};
+    const error = record.error;
+    const message = isRecord(error) && typeof error.message === 'string'
+      ? error.message
+      : typeof record.detail === 'string'
+        ? record.detail
+        : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return parseCanonicalModelList(payload);
+}
+
 export async function fetchInferenceModels(): Promise<ModelInfo[]> {
   try {
-    const response = await fetch(apiUrl('/v1/inference/models'));
-    if (!response.ok) {
-      return [];
-    }
-    const payload = (await response.json()) as { data?: ModelInfo[] };
-    return Array.isArray(payload.data) ? payload.data : [];
+    return (await fetchCanonicalModelList()).data;
   } catch {
     return [];
   }

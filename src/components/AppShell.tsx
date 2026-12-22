@@ -8,7 +8,7 @@ import { StatusDot, statusKind } from './ui/StatusDot';
 import CommandPalette from './commands/CommandPalette';
 import BootScreen, { useBootGate } from './BootScreen';
 import SystemInspector from './SystemInspector';
-import { usePreferences } from '../lib/preferences';
+import { savePreferences, usePreferences } from '../lib/preferences';
 import AmbientBackdrop from './AmbientBackdrop';
 
 /** Small inline monochrome markers (currentColor tinted). No external icon dep. */
@@ -46,14 +46,16 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
       { to: '/search', label: 'Search', sub: 'Discover sources', icon: 'search' },
       { to: '/browser', label: 'Browser', sub: 'Rendered web', icon: 'folder' },
       { to: '/intel', label: 'Research', sub: 'Evidence & memory', icon: 'brain' },
+      { to: '/harnesses', label: 'Harnesses', sub: 'Pick the active harness', icon: 'capabilities' },
+      { to: '/playbook', label: 'Playbook', sub: 'Agents & sign-in', icon: 'brain' },
+      { to: '/collab-room', label: 'Collab room', sub: 'Agent group chat', icon: 'chat' },
     ],
   },
   {
     id: 'operations',
     label: 'Operations',
     items: [
-      { to: '/market', label: 'Market desk', sub: 'Research & execution', icon: 'trade' },
-      { to: '/mcs', label: 'Market cognition', sub: 'Read-only MCS view', icon: 'brain' },
+      { to: '/market', label: 'Market desk', sub: 'Trading & market cognition', icon: 'trade' },
       { to: '/commands', label: 'Command', sub: 'All capabilities', icon: 'cmd' },
       { to: '/desktop', label: 'Desktop Commander', sub: 'Governed desktop', icon: 'desktop' },
       { to: '/live', label: 'Live Remote View', sub: 'Stream & control', icon: 'desktop' },
@@ -67,11 +69,13 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
     items: [
       { to: '/overview', label: 'System overview', sub: 'Runtime home', icon: 'overview' },
       { to: '/desk', label: 'Control desk', sub: 'Readiness & approvals', icon: 'capabilities' },
+      { to: '/approvals', label: 'Approvals', sub: 'Shopify, MCP, training, live', icon: 'capabilities' },
       { to: '/models', label: 'Models', sub: 'Inventory & roles', icon: 'wave' },
       { to: '/capabilities', label: 'Capabilities', sub: 'MCP, tools & skills', icon: 'capabilities' },
       { to: '/capabilities?tab=skills', label: 'Skills', sub: 'Instructions & versions', icon: 'capabilities' },
       { to: '/activity', label: 'Activity', sub: 'Traces & spans', icon: 'activity' },
       { to: '/architecture', label: 'Architecture', sub: 'Repositories & layers', icon: 'brain' },
+      { to: '/spatial', label: 'Spatial plan', sub: 'Measured floor plan', icon: 'overview' },
       { to: '/settings', label: 'Settings', sub: 'Connection & preferences', icon: 'cmd' },
     ],
   },
@@ -85,7 +89,7 @@ const layers: Array<{ key: LayerName; label: string }> = [
 
 type SimpleEvent = { id: string; type: string; timestamp: number };
 
-function HeaderBar({ layerStatus, onOpenBoot }: { layerStatus: Record<LayerName, string>; onOpenBoot: () => void }) {
+function HeaderBar({ layerStatus, onOpenBoot, developerMode, onToggleDeveloperMode }: { layerStatus: Record<LayerName, string>; onOpenBoot: () => void; developerMode: boolean; onToggleDeveloperMode: () => void }) {
   const ok = statusKind(layerStatus.cognitive) === 'ok';
   return (
     <header className="header-bar">
@@ -101,6 +105,9 @@ function HeaderBar({ layerStatus, onOpenBoot }: { layerStatus: Record<LayerName,
           Boot log
         </button>
         <NavLink to="/" className="header-pill">Workspaces</NavLink>
+        <button type="button" className="header-pill" aria-pressed={developerMode} onClick={onToggleDeveloperMode} title="Switch between guided and engineering workspaces">
+          Developer Mode {developerMode ? 'On' : 'Off'}
+        </button>
         <StatusDot status={layerStatus.cognitive} label={ok ? 'CORE CONNECTED' : undefined} pulse={ok} />
         <span className="header-meta">v0.1.0 · R27</span>
       </div>
@@ -131,7 +138,7 @@ function NavSection({ group }: { group: { id: string; label: string; items: NavI
   );
 }
 
-function LeftSidebar() {
+function LeftSidebar({ developerMode }: { developerMode: boolean }) {
   return (
     <aside className="side-nav">
       <NavLink to="/" end className={({ isActive }) => cn('launcher-link', isActive && 'launcher-link--active')}>
@@ -145,6 +152,19 @@ function LeftSidebar() {
         {navGroups.map((group) => (
           <NavSection key={group.id} group={group} />
         ))}
+        {developerMode && (
+          <div className="nav-section">
+            <div className="nav-section__label">Developer</div>
+            <NavLink to="/developer" className={({ isActive }) => cn('nav-item', isActive ? 'nav-item--active' : 'nav-item--inactive')}>
+              <span className="nav-item__icon"><NavIcon icon="activity" /></span>
+              <span className="nav-item__body">
+                <span className="nav-item__label">Execution plane</span>
+                <span className="nav-item__sub">Runtime · MCP · tasks</span>
+              </span>
+              <span className="nav-item__rail" />
+            </NavLink>
+          </div>
+        )}
       </nav>
       <div className="nav__footer">
         <span className="nav-footprint">Local runtime · Offline-first</span>
@@ -250,9 +270,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="app-shell">
       <AmbientBackdrop />
-      <HeaderBar layerStatus={layerStatus} onOpenBoot={boot.open} />
+      <HeaderBar
+        layerStatus={layerStatus}
+        onOpenBoot={boot.open}
+        developerMode={preferences.developerMode}
+        onToggleDeveloperMode={() => savePreferences({ ...preferences, developerMode: !preferences.developerMode })}
+      />
       <div className="shell-body">
-        <LeftSidebar />
+        <LeftSidebar developerMode={preferences.developerMode} />
         <main className="workspace">
           <div className="workspace__surface">
             {!systemOk && (
