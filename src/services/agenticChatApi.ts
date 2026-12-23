@@ -11,11 +11,17 @@ export interface AgentToolTrace {
   error?: string;
   note?: string;
   approval_id?: string;
+  approval_mode?: 'external' | string;
+  approval_target?: string;
+  action_digest?: string;
   approval_display?: {
     command_id?: string;
     command?: string;
     cwd?: string;
     timeout_seconds?: number;
+    tool?: string;
+    target?: string;
+    summary?: string;
   };
   result?: unknown;
 }
@@ -119,6 +125,91 @@ export async function approveAgentTool(
     throw new Error(detail || 'The one-time tool approval could not be completed.');
   }
   return payload;
+}
+
+export interface ExternalToolApprovalResult {
+  status: string;
+  decision: 'approve_once' | 'deny';
+  approval_id: string;
+  approval_recorded: boolean;
+  executed: false;
+  retry_required: boolean;
+  approval_scope: string;
+  persistent_permission_changed: boolean;
+  record?: unknown;
+}
+
+export interface ExternalApprovalRetryResult extends AgenticChatResponse {
+  approval_id: string;
+  decision: 'approve_once' | 'deny';
+  approval_status: string;
+  approval_recorded: boolean;
+  pending_approvals?: AgentToolTrace[];
+  retry?: {
+    approval_id: string;
+    tool: string;
+    decision: 'approve_once' | 'deny';
+    automatic: boolean;
+  };
+  reply?: string;
+}
+
+/**
+ * Record a human decision for an external (Codex/MCP) pending approval.
+ * Core records the decision only; it never executes the tool here. The
+ * external agent retries the same MCP call with the approval id.
+ */
+export async function decideExternalApproval(
+  approvalId: string,
+  decision: 'approve_once' | 'deny' = 'approve_once',
+): Promise<ExternalToolApprovalResult> {
+  const response = await fetch(apiUrl(`/api/operator/approvals/${encodeURIComponent(approvalId)}/decision`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision }),
+  });
+  const payload = await response.json() as ExternalToolApprovalResult & {
+    detail?: string | { message?: string };
+    error?: string | { message?: string };
+  };
+  if (!response.ok) {
+    const detail = payload.detail || payload.error;
+    const text = typeof detail === 'string' ? detail : detail?.message;
+    throw new Error(text || 'The external tool approval decision could not be recorded.');
+  }
+  return payload;
+}
+
+/**
+ * Run the automatic Retry Codex action after an approve or deny decision.
+ * Core starts one bounded Codex turn that calls the same MCP tool with the
+ * original arguments plus the approval id; Core's approval authority still
+ * enforces the single-use binding.
+ */
+export async function retryExternalApproval(approvalId: string): Promise<ExternalApprovalRetryResult> {
+  const response = await fetch(apiUrl(`/api/operator/approvals/${encodeURIComponent(approvalId)}/retry`), {
+    method: 'POST',
+  });
+  const payload = await response.json() as ExternalApprovalRetryResult & {
+    detail?: string | { message?: string };
+    error?: string | { message?: string };
+  };
+  if (!response.ok) {
+    const detail = payload.detail || payload.error;
+    const text = typeof detail === 'string' ? detail : detail?.message;
+    throw new Error(text || 'Automatic Retry Codex failed.');
+  }
+  const text = typeof payload.text === 'string'
+    ? payload.text
+    : typeof payload.reply === 'string' ? payload.reply : '';
+  if (!text) {
+    throw new Error('Codex retry returned an invalid response: text is missing.');
+  }
+  return {
+    ...payload,
+    text,
+    tool_trace: Array.isArray(payload.tool_trace) ? payload.tool_trace : [],
+  };
 }
 
 export interface AgentToolCatalogItem {

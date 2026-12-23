@@ -67,6 +67,7 @@ const navGroups: Array<{ id: string; label: string; items: NavItem[] }> = [
     id: 'system',
     label: 'System',
     items: [
+      { to: '/status', label: 'Stack status', sub: 'Running, failed, approvals, chat', icon: 'overview' },
       { to: '/overview', label: 'System overview', sub: 'Runtime home', icon: 'overview' },
       { to: '/desk', label: 'Control desk', sub: 'Readiness & approvals', icon: 'capabilities' },
       { to: '/approvals', label: 'Approvals', sub: 'Shopify, MCP, training, live', icon: 'capabilities' },

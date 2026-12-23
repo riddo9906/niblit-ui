@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sendAgenticChat } from '../services/agenticChatApi';
+import { retryExternalApproval, sendAgenticChat } from '../services/agenticChatApi';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -54,5 +54,47 @@ describe('governed agent chat transport', () => {
       json: async () => ({ tool_trace: [] }),
     }));
     await expect(sendAgenticChat([], 'qwen2.5-coder-3b')).rejects.toThrow('text is missing');
+  });
+
+  it('runs automatic Retry Codex through the operator retry route', async () => {
+    const fetcher = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        approval_id: 'niblit-apr-test',
+        decision: 'approve_once',
+        approval_status: 'approved',
+        text: 'The approved edit applied.',
+        source: 'codex_cli',
+        retry: {
+          approval_id: 'niblit-apr-test',
+          tool: 'niblit_shared_edit',
+          decision: 'approve_once',
+          automatic: true,
+        },
+        tool_trace: [{
+          tool_call_id: 'retry-call-1',
+          tool: 'niblit_shared_edit',
+          status: 'success',
+          arguments: { path: 'ROADMAP.md', approval_id: 'niblit-apr-test' },
+        }],
+      }),
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const result = await retryExternalApproval('niblit-apr-test');
+    expect(fetcher.mock.calls[0][0]).toContain('/api/operator/approvals/niblit-apr-test/retry');
+    expect(fetcher.mock.calls[0][1]).toMatchObject({ method: 'POST' });
+    expect(result.text).toBe('The approved edit applied.');
+    expect(result.retry?.automatic).toBe(true);
+    expect(result.tool_trace[0].status).toBe('success');
+  });
+
+  it('surfaces automatic Retry Codex refusals', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ detail: 'approval_not_decided: approve or deny the external approval first' }),
+    }));
+    await expect(retryExternalApproval('niblit-apr-test')).rejects.toThrow('approval_not_decided');
   });
 });

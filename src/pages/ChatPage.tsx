@@ -21,7 +21,7 @@ import { useRuntimeStore } from '../state/runtimeStore';
 import { cn } from '../lib/utils';
 import { StatusDot, statusKind } from '../components/ui/StatusDot';
 import { type ChatAttachment, indexAttachment, documentContext } from '../services/attachmentsApi';
-import { approveAgentTool, fetchAgentToolCatalog, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
+import { approveAgentTool, decideExternalApproval, fetchAgentToolCatalog, retryExternalApproval, sendAgenticChat, type AgentToolCatalog, type AgentToolTrace } from '../services/agenticChatApi';
 import OllamaAgenticWorkspace from '../components/OllamaAgenticWorkspace';
 import { runLocalTask, useLocalRuntime } from '../state/localRuntimeStore';
 import ChatMarkdown from '../components/chat/ChatMarkdown';
@@ -322,6 +322,77 @@ export default function ChatPage() {
         : item),
     }));
     try {
+      if (trace.approval_mode === 'external') {
+        const approvalId = trace.approval_id;
+        const outcome = await decideExternalApproval(approvalId, decision);
+        setMessages(current => current.map(message => message.id !== messageId ? message : {
+          ...message,
+          toolTrace: message.toolTrace?.map(item => item.approval_id === approvalId
+            ? {
+                ...item,
+                status: 'retrying',
+                note: 'Decision recorded; Retry Codex is running the same call with the approval ID.',
+                approval_display: item.approval_mode === 'external' && item.approval_display
+                  ? { ...item.approval_display, summary: 'Decision recorded; Retry Codex is running the same call with the approval ID.' }
+                  : item.approval_display,
+                result: undefined,
+              }
+            : item),
+        }));
+        try {
+          const retry = await retryExternalApproval(approvalId);
+          const header = decision === 'deny'
+            ? '\n\n[Operator denied this external tool call. Retry Codex ran the same MCP call with the denial approval ID.]'
+            : '\n\n[Operator approved once. Retry Codex ran the same MCP call with the approval ID.]';
+          const retryText = (retry.text || '').trim();
+          const retryTrace = (retry.tool_trace || []).map(item => ({
+            ...item,
+            note: item.note ? `${item.note} · Retry Codex` : 'Retry Codex',
+          }));
+          setMessages(current => current.map(message => message.id !== messageId ? message : {
+            ...message,
+            text: message.text + header + (retryText ? `\n\n${retryText}` : ''),
+            toolTrace: [
+              ...(message.toolTrace?.map(item => item.approval_id === approvalId
+                ? {
+                    ...item,
+                    status: outcome.status,
+                    note: 'Decision recorded; Retry Codex finished. See the next tool trace for its result.',
+                    approval_display: item.approval_mode === 'external' && item.approval_display
+                      ? { ...item.approval_display, summary: 'Decision recorded; Retry Codex finished. See the next tool trace for its result.' }
+                      : item.approval_display,
+                    approval_id: undefined,
+                    result: undefined,
+                  }
+                : item) ?? []),
+              ...retryTrace,
+            ],
+          }));
+        } catch (retryCause) {
+          const detail = retryCause instanceof Error ? retryCause.message : 'Retry Codex failed';
+          const decisionNote = decision === 'deny'
+            ? '\n\n[Operator denied this external tool call. Core recorded the denial.]'
+            : '\n\n[Operator approved once. Core recorded the decision.]';
+          setError(detail);
+          setMessages(current => current.map(message => message.id !== messageId ? message : {
+            ...message,
+            text: message.text + decisionNote + `\n\n[Automatic Retry Codex failed: ${detail}]`,
+            toolTrace: message.toolTrace?.map(item => item.approval_id === approvalId
+              ? {
+                  ...item,
+                  status: outcome.status,
+                  note: `Decision recorded; automatic Retry Codex failed: ${detail}`,
+                  approval_display: item.approval_mode === 'external' && item.approval_display
+                    ? { ...item.approval_display, summary: `Decision recorded; automatic Retry Codex failed: ${detail}` }
+                    : item.approval_display,
+                  approval_id: undefined,
+                  result: undefined,
+                }
+              : item),
+          }));
+        }
+        return;
+      }
       const outcome = await approveAgentTool(trace.approval_id, decision);
       const output = safeToolArguments(outcome.result ?? outcome);
       const note = decision === 'deny'
@@ -773,8 +844,22 @@ export default function ChatPage() {
         models: listed,
       });
     }
+    const codex = Array.isArray(data?.codex) ? null : (data?.codex as ModelProviderEntry | undefined);
+    const codexModels = take([
+      ...(codex?.models && Array.isArray(codex.models) ? codex.models : []),
+      ...models.filter(model => model.startsWith('codex/')),
+    ]);
+    if (codexModels.length) {
+      groups.push({
+        id: 'codex',
+        label: 'Codex (ChatGPT subscription · governed MCP)',
+        available: codex ? codex.available !== false : true,
+        reason: codex?.reason ?? null,
+        models: codexModels,
+      });
+    }
     const localGgufModels = take([
-      ...models.filter(model => !model.startsWith('niblit') && !model.startsWith('openai/') && !model.includes(':')),
+      ...models.filter(model => !model.startsWith('niblit') && !model.startsWith('openai/') && !model.startsWith('codex/') && !model.includes(':')),
       'qwen2.5-coder-3b',
       'qwen2.5-coder-14b',
       'qwen3-8b',
@@ -829,6 +914,8 @@ export default function ChatPage() {
     if (local) badges.push({ id: 'local_gguf', label: 'Local GGUF', available: local.available === true, reason: local.reason ?? null });
     const cloud = one(data.cloud);
     if (cloud) badges.push({ id: 'cloud', label: 'Cloud', available: cloud.available !== false, reason: cloud.reason ?? null });
+    const codex = one(data.codex);
+    if (codex) badges.push({ id: 'codex', label: 'Codex', available: codex.available === true, reason: codex.reason ?? null });
     return badges;
   })();
 
@@ -1018,7 +1105,13 @@ export default function ChatPage() {
                 </details>
               )}
               {message.toolTrace && message.toolTrace.length > 0 && (
-                <details className="chat-tool-trace">
+                <details
+                  className="chat-tool-trace"
+                  open={message.toolTrace.some(trace =>
+                    trace.status === 'authorization_required'
+                    || trace.status === 'retrying'
+                    || (trace.approval_mode === 'external' && (trace.note || '').includes('Retry Codex')))}
+                >
                   <summary>Tool activity · {message.toolTrace.length} call{message.toolTrace.length === 1 ? '' : 's'}</summary>
                   <div className="chat-tool-trace__items">
                     {message.toolTrace.map((trace, index) => (
@@ -1038,12 +1131,23 @@ export default function ChatPage() {
                         {trace.status === 'authorization_required' && trace.approval_id && (
                           <div className="chat-tool-trace__approval">
                             <span>Core requires your approval before this action can run.</span>
+                            {trace.approval_mode === 'external' && (
+                              <span>After you approve or deny, Retry Codex will retry this same call with the approval ID.</span>
+                            )}
                             {trace.approval_display && (
-                              <dl className="chat-tool-trace__approval-detail">
-                                <div><dt>Command</dt><dd><code>{trace.approval_display.command}</code></dd></div>
-                                <div><dt>Working folder</dt><dd><code>{trace.approval_display.cwd}</code></dd></div>
-                                <div><dt>Timeout</dt><dd>{String(trace.approval_display.timeout_seconds)} s</dd></div>
-                              </dl>
+                              trace.approval_mode === 'external' ? (
+                                <dl className="chat-tool-trace__approval-detail">
+                                  <div><dt>Tool</dt><dd><code>{trace.approval_display.tool || trace.tool}</code></dd></div>
+                                  {trace.approval_display.target && <div><dt>Target</dt><dd><code>{trace.approval_display.target}</code></dd></div>}
+                                  {trace.approval_display.summary && <div><dt>Action</dt><dd>{trace.approval_display.summary}</dd></div>}
+                                </dl>
+                              ) : (
+                                <dl className="chat-tool-trace__approval-detail">
+                                  <div><dt>Command</dt><dd><code>{trace.approval_display.command}</code></dd></div>
+                                  <div><dt>Working folder</dt><dd><code>{trace.approval_display.cwd}</code></dd></div>
+                                  <div><dt>Timeout</dt><dd>{String(trace.approval_display.timeout_seconds)} s</dd></div>
+                                </dl>
+                              )
                             )}
                             <button type="button" onClick={() => void approveToolCall(message.id, trace, 'approve_once')}>Approve once</button>
                             <button type="button" className="chat-tool-trace__deny" onClick={() => void approveToolCall(message.id, trace, 'deny')}>Deny</button>

@@ -12,6 +12,7 @@ const ActivityPage = lazy(() => import('./pages/ActivityPage'));
 const DesktopCommanderPage = lazy(() => import('./pages/DesktopCommanderPage'));
 const DomainWorkspacePage = lazy(() => import('./pages/DomainWorkspacePage'));
 const OverviewPage = lazy(() => import('./pages/OverviewPage'));
+const StackStatusPage = lazy(() => import('./pages/StackStatusPage'));
 const CognitivePage = lazy(() => import('./pages/CognitivePage'));
 const InferencePage = lazy(() => import('./pages/InferencePage'));
 const ExecutionPage = lazy(() => import('./pages/ExecutionPage'));
@@ -54,6 +55,7 @@ function App() {
               <Routes>
                 <Route path="/" element={homeElement} />
                 <Route path="/index.html" element={homeElement} />
+                <Route path="/status" element={<StackStatusPage />} />
                 <Route path="/overview" element={<OverviewPage />} />
                 <Route path="/search" element={<SearchPage />} />
                 <Route path="/activity" element={<ActivityPage />} />

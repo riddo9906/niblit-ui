@@ -181,7 +181,7 @@ export default function HarnessesPage() {
                   </div>
                   {selected && <div className="harness-note">Selected for Core harness runs{selection.model ? ` with model ${selection.model}` : ''}.</div>}
                   <div className="harness-card__foot">
-                    {item.execution === 'core_governed_loop' && models.length > 0 && (
+                    {(item.execution === 'core_governed_loop' || item.execution === 'core_codex_cli') && models.length > 0 && (
                       <select
                         aria-label={`Model for ${id}`}
                         value={currentModel}
@@ -194,7 +194,7 @@ export default function HarnessesPage() {
                     <button
                       className="btn"
                       disabled={!!busy || selected}
-                      onClick={() => void pick(item, item.execution === 'core_governed_loop' ? currentModel || undefined : undefined)}
+                      onClick={() => void pick(item, (item.execution === 'core_governed_loop' || item.execution === 'core_codex_cli') ? currentModel || undefined : undefined)}
                     >
                       {busy === id ? 'Selecting…' : selected ? 'Selected' : 'Select harness'}
                     </button>
